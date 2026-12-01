@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Quill
+GenericName=Terminal
+Comment=A small, fast, black and white terminal
+Exec=quill
+Icon=quill
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;
+StartupWMClass=quill

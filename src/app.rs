@@ -1,0 +1,1218 @@
+//! The window: input goes in, frames come out.
+
+use crate::canvas::{Canvas, Rect};
+use crate::cursor::{self, Look, Motion, Shape};
+use crate::font::{self, Fonts, UiFont};
+use crate::input;
+use crate::logo;
+use crate::panel::{self, Action, Button, Panel};
+use crate::render::{CursorCell, Frame, Palette, Renderer};
+use crate::settings::{self, default_value, Id, Section, Settings, Value};
+use crate::place::{self, Place, Places};
+use crate::splash::{self, Splash};
+use crate::update::{self, Status};
+
+mod menu;
+use menu::Menu;
+
+use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoopSender, Msg};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Rgb};
+use arboard::{Clipboard, GetExtLinux, LinuxClipboardKind, SetExtLinux};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::platform::x11::WindowAttributesExtX11;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Window, WindowId, WindowLevel};
+
+pub const TITLE: &str = "Quill";
+const RESIZE_GRIP: f64 = 6.0;
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Cursor moves this soon after a key press count as typing.
+const TYPING: Duration = Duration::from_millis(400);
+const BELL: Duration = Duration::from_millis(180);
+/// How long settings sit still before they are saved.
+const SAVE_AFTER: Duration = Duration::from_millis(400);
+
+/// How long a window sits still before where it is gets remembered.
+const SETTLED: Duration = Duration::from_millis(500);
+
+/// What other threads tell the window.
+#[derive(Debug)]
+pub enum AppEvent {
+    Term(TermEvent),
+    /// About this repository.
+    Update(String, Status),
+}
+
+/// Forwards terminal events to the window, collapsing floods of wakeups into one.
+#[derive(Clone)]
+pub struct Proxy {
+    pub proxy: EventLoopProxy<AppEvent>,
+    pub pending: Arc<AtomicBool>,
+}
+
+impl EventListener for Proxy {
+    fn send_event(&self, event: TermEvent) {
+        if matches!(event, TermEvent::Wakeup) && self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.proxy.send_event(AppEvent::Term(event));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Size {
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+pub fn frame(w: u32, h: u32, s: &Settings) -> Frame {
+    Frame {
+        w: w as usize,
+        h: h as usize,
+        border: s.int(Id::BorderWidth) as usize,
+        padding: s.int(Id::Padding) as usize,
+    }
+}
+
+pub fn grid_size(frame: &Frame, fonts: &Fonts) -> Size {
+    let edge = 2 * frame.origin();
+    Size {
+        cols: (frame.w.saturating_sub(edge) / fonts.cell_w).clamp(2, 4000),
+        rows: (frame.h.saturating_sub(edge) / fonts.cell_h).clamp(1, 4000),
+    }
+}
+
+pub fn window_size(size: Size, fonts: &Fonts) -> WindowSize {
+    WindowSize {
+        num_lines: size.rows as u16,
+        num_cols: size.cols as u16,
+        cell_width: fonts.cell_w as u16,
+        cell_height: fonts.cell_h as u16,
+    }
+}
+
+pub fn term_config(s: &Settings) -> Config {
+    let shape = [CursorShape::Beam, CursorShape::Block, CursorShape::Underline][s.int(Id::CursorShape) as usize];
+    Config {
+        scrolling_history: s.int(Id::Scrollback) as usize,
+        default_cursor_style: CursorStyle { shape, blinking: false },
+        ..Config::default()
+    }
+}
+
+type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
+
+pub struct Quill {
+    term: Arc<FairMutex<Term<Proxy>>>,
+    pty: EventLoopSender,
+    pending: Arc<AtomicBool>,
+    settings: Settings,
+    config: PathBuf,
+    /// Changed here but not saved yet, and when to save.
+    unsaved: Vec<Id>,
+    save_at: Option<Instant>,
+
+    fonts: Fonts,
+    ui: Option<UiFont>,
+    palette: Palette,
+    renderer: Renderer,
+    size: Size,
+    window: Option<Rc<Window>>,
+    surface: Option<Surface>,
+    /// The terminal alone. Everything that moves is drawn over a copy of this.
+    base: Vec<u32>,
+    /// What was drawn over the base last frame, and has to be put back.
+    over: Vec<Rect>,
+    /// The terminal's contents may have changed.
+    stale: bool,
+    /// Something needs drawing.
+    dirty: bool,
+    /// Everything needs drawing.
+    full: bool,
+    last_frame: Instant,
+    /// When to draw next even if nothing happens, for animations.
+    wake: Option<Instant>,
+
+    cursor: Option<CursorCell>,
+    motion: Motion,
+    last_key: Option<Instant>,
+    blink_from: Instant,
+    splash: Option<Splash>,
+    panel: Panel,
+    menu: Option<Menu>,
+    want_menu: bool,
+    update: Status,
+    proxy: EventLoopProxy<AppEvent>,
+    places: Places,
+    places_at: Option<Instant>,
+    opened: Instant,
+    bell: Option<Instant>,
+
+    clipboard: Option<Clipboard>,
+    focused: bool,
+    mods: ModifiersState,
+    mouse: PhysicalPosition<f64>,
+    icon: Option<CursorIcon>,
+    cell: (usize, usize),
+    held: Option<u8>,
+    selecting: bool,
+    last_click: Option<(Instant, (usize, usize), u8)>,
+    wheel: f64,
+}
+
+impl Quill {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        settings: Settings, config: PathBuf, term: Arc<FairMutex<Term<Proxy>>>, pty: EventLoopSender,
+        proxy: Proxy, fonts: Fonts, size: Size, places: Places,
+    ) -> Quill {
+        let now = Instant::now();
+        Quill {
+            term,
+            pty,
+            pending: proxy.pending,
+            proxy: proxy.proxy,
+            places,
+            places_at: None,
+            opened: now,
+            menu: None,
+            want_menu: false,
+            update: Status::Idle,
+            config,
+            unsaved: vec![],
+            save_at: None,
+            fonts,
+            ui: None,
+            palette: Palette::new(&settings),
+            renderer: Renderer::default(),
+            size,
+            window: None,
+            surface: None,
+            base: vec![],
+            over: vec![],
+            stale: true,
+            dirty: false,
+            full: true,
+            last_frame: now - Duration::from_millis(100),
+            wake: None,
+            cursor: None,
+            motion: Motion::default(),
+            last_key: None,
+            blink_from: now,
+            splash: settings.on(Id::Splash).then(Splash::new),
+            panel: Panel::new(),
+            bell: None,
+            clipboard: None,
+            focused: true,
+            mods: ModifiersState::empty(),
+            mouse: PhysicalPosition::new(0.0, 0.0),
+            icon: None,
+            cell: (0, 0),
+            held: None,
+            selecting: false,
+            last_click: None,
+            wheel: 0.0,
+            settings,
+        }
+    }
+
+    pub fn shut_down(&mut self) {
+        self.remember_main();
+        if self.menu.is_some() {
+            self.close_menu();
+        }
+        self.save_places();
+        self.save();
+        let _ = self.pty.send(Msg::Shutdown);
+    }
+
+    fn write(&self, bytes: impl Into<Vec<u8>>) {
+        let _ = self.pty.send(Msg::Input(bytes.into().into()));
+    }
+
+    fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    fn window_px(&self) -> PhysicalSize<u32> {
+        self.window.as_ref().map_or(PhysicalSize::new(1, 1), |w| w.inner_size())
+    }
+
+    fn frame(&self) -> Frame {
+        let size = self.window_px();
+        frame(size.width, size.height, &self.settings)
+    }
+
+    fn cell_size(&self) -> (usize, usize) {
+        (self.fonts.cell_w, self.fonts.cell_h)
+    }
+
+    /// Fits the grid to the window, and draws everything again.
+    fn resize(&mut self) {
+        let size = grid_size(&self.frame(), &self.fonts);
+        if size != self.size {
+            self.size = size;
+            self.term.lock().resize(size);
+        }
+        let _ = self.pty.send(Msg::Resize(window_size(size, &self.fonts)));
+        self.motion.hide();
+        self.redraw_all();
+    }
+
+    fn redraw_all(&mut self) {
+        (self.full, self.stale, self.dirty) = (true, true, true);
+    }
+
+    fn terminal_changed(&mut self) {
+        (self.stale, self.dirty) = (true, true);
+    }
+
+    fn has_selection(&self) -> bool {
+        self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    // ---- remembering the window ----
+
+    fn remember_main(&mut self) {
+        // A window that has only just opened may not have been put anywhere yet.
+        if let Some(window) = self.window.as_ref().filter(|_| self.opened.elapsed() > SETTLED) {
+            remember(window, &mut self.places.main);
+        }
+    }
+
+    fn save_places(&mut self) {
+        self.places_at = None;
+        if let Err(e) = self.places.save() {
+            eprintln!("quill: could not remember the window: {e}");
+        }
+    }
+
+    // ---- settings ----
+
+    fn set(&mut self, id: Id, value: Value) {
+        let ids = self.settings.set(id, value);
+        self.apply(&ids);
+    }
+
+    fn apply(&mut self, ids: &[Id]) {
+        if ids.is_empty() {
+            return;
+        }
+        let touched = |section: Section| ids.iter().any(|id| settings::def(*id).section == section);
+        if touched(Section::Text) {
+            self.fonts.update(&self.settings);
+            self.resize();
+        }
+        for id in ids {
+            match id {
+                Id::Padding | Id::BorderWidth => self.resize(),
+                Id::CursorShape | Id::Scrollback => {
+                    let config = term_config(&self.settings);
+                    self.term.lock().set_options(config);
+                }
+                Id::Opacity => self.apply_opacity(),
+                Id::TitleBar => {
+                    if let Some(w) = &self.window {
+                        w.set_decorations(self.settings.on(Id::TitleBar));
+                    }
+                }
+                Id::OnTop => self.apply_level(),
+                Id::Repository if !self.update.busy() => self.update = Status::Idle,
+                _ => {}
+            }
+        }
+        self.palette = Palette::new(&self.settings);
+        for id in ids {
+            if !self.unsaved.contains(id) {
+                self.unsaved.push(*id);
+            }
+        }
+        self.save_at = Some(Instant::now() + SAVE_AFTER);
+        self.redraw_all();
+    }
+
+    fn apply_level(&self) {
+        if let Some(w) = &self.window {
+            let top = self.settings.on(Id::OnTop);
+            let level = if top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
+            w.set_window_level(level);
+            if let Some(menu) = &self.menu {
+                menu.window.set_window_level(level);
+            }
+        }
+    }
+
+    /// winit has no call for this, so ask the compositor directly.
+    fn apply_opacity(&self) {
+        let Some(window) = &self.window else { return };
+        let Ok(handle) = window.window_handle() else { return };
+        let id = match handle.as_raw() {
+            RawWindowHandle::Xlib(h) => h.window as u32,
+            RawWindowHandle::Xcb(h) => h.window.get(),
+            _ => return,
+        };
+        let value = (self.settings.int(Id::Opacity) as u64 * u32::MAX as u64 / 100) as u32;
+        let set = || -> Result<(), Box<dyn std::error::Error>> {
+            use x11rb::connection::Connection;
+            use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
+            use x11rb::wrapper::ConnectionExt as _;
+            let (conn, _) = x11rb::connect(None)?;
+            let atom = conn.intern_atom(false, b"_NET_WM_WINDOW_OPACITY")?.reply()?.atom;
+            conn.change_property32(PropMode::REPLACE, id, atom, AtomEnum::CARDINAL, &[value])?.check()?;
+            conn.flush()?;
+            Ok(())
+        };
+        if let Err(e) = set() {
+            eprintln!("quill: could not change the opacity: {e}");
+        }
+    }
+
+    fn save(&mut self) {
+        self.save_at = None;
+        if self.unsaved.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.unsaved);
+        if let Err(e) = self.settings.save(&self.config, &ids) {
+            eprintln!("quill: could not save settings: {e}");
+            self.panel.say(format!("Your settings could not be saved: {e}"), Instant::now());
+            self.unsaved = ids;
+            self.dirty = true;
+        }
+    }
+
+    // ---- drawing ----
+
+    fn draw(&mut self) {
+        let Some(window) = self.window.clone() else { return };
+        let PhysicalSize { width, height } = window.inner_size();
+        let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) else { return };
+        let frame = frame(width, height, &self.settings);
+        let now = Instant::now();
+        self.dirty = false;
+        self.wake = None;
+        if self.base.len() != frame.w * frame.h {
+            self.base.clear();
+            self.base.resize(frame.w * frame.h, 0);
+            self.full = true;
+        }
+
+        // Bring the base up to date.
+        let mut areas = vec![];
+        if self.stale || self.full {
+            self.stale = false;
+            self.pending.store(false, Ordering::Release);
+            self.cursor = self.renderer.snapshot(&self.term.lock(), &self.palette);
+            let border = self.settings.color(Id::Border);
+            areas = self.renderer.paint(&mut self.base, &frame, &mut self.fonts, &self.palette, border, self.full);
+        }
+
+        let Some(surface) = &mut self.surface else { return };
+        if surface.resize(w, h).is_err() {
+            return;
+        }
+        let Ok(mut buf) = surface.buffer_mut() else { return };
+        let whole = Rect::new(0, 0, width as i32, height as i32);
+        if self.full || buf.age() == 0 {
+            areas = vec![whole];
+        }
+        areas.append(&mut self.over);
+        for r in &mut areas {
+            // The window may have shrunk since the last frame.
+            *r = r.intersect(whole);
+            for y in r.y as usize..r.bottom() as usize {
+                let row = y * frame.w + r.x as usize..y * frame.w + r.right() as usize;
+                buf[row.clone()].copy_from_slice(&self.base[row]);
+            }
+        }
+
+        // Then everything that moves goes on top.
+        let mut wakes: Vec<Instant> = vec![];
+        let tick = now + Duration::from_micros(1_000_000 / self.settings.fps() as u64);
+        let mut canvas = Canvas::new(&mut buf, frame.w, frame.h);
+        let s = &self.settings;
+        let cell = (self.fonts.cell_w, self.fonts.cell_h);
+        let nib = self.cursor.map(|c| {
+            let o = frame.origin();
+            ((o + c.col * cell.0) as f32, (o + (c.row + 1) * cell.1) as f32)
+        });
+
+        if let Some(c) = self.cursor {
+            let o = frame.origin();
+            let (x, y) = ((o + c.col * cell.0) as f32, (o + c.row * cell.1) as f32);
+            let own = [Shape::Beam, Shape::Block, Shape::Underline][s.int(Id::CursorShape) as usize];
+            let mut shape = match c.shape {
+                _ if !s.on(Id::AppCursor) => own,
+                CursorShape::Block => Shape::Block,
+                CursorShape::Underline => Shape::Underline,
+                CursorShape::HollowBlock => Shape::Hollow,
+                _ => Shape::Beam,
+            };
+            let cell = (cell.0 * (1 + c.wide as usize), cell.1);
+            let size = s.int(Id::CursorSize);
+            let half = cursor::half(shape, cell, size);
+            let typing = self.last_key.is_some_and(|t| now.saturating_duration_since(t) < TYPING);
+            let animate = self.splash.is_none() && (typing || s.int(Id::TrailWhen) == 1);
+            let was = self.motion.pos();
+            self.motion.go(x, y, half, animate, s, now);
+            if self.motion.step(half, s, now) {
+                wakes.push(tick);
+            }
+            if s.on(Id::BlinkPause) && was != self.motion.pos() && was.is_some() {
+                self.blink_from = now;
+            }
+            let inside = frame.inside();
+            canvas.clipped(inside, |canvas| {
+                if s.on(Id::Trail) {
+                    self.over.push(self.motion.trail.draw(canvas, &Look::new(s, half), now));
+                }
+                // Changing settings counts, so that they can be seen at work.
+                let focused = self.focused || self.menu.as_ref().is_some_and(|m| m.focused);
+                if !focused && s.on(Id::Hollow) {
+                    shape = Shape::Hollow;
+                }
+                // A cursor that is not listening does not flash.
+                let (alpha, next) = match focused {
+                    true => cursor::blink(s, now.saturating_duration_since(self.blink_from)),
+                    false => (1.0, None),
+                };
+                wakes.extend(next.map(|n| now + n));
+                if let Some((x, y)) = self.motion.pos() {
+                    let r = cursor::shape_rect(shape, x, y, cell, size);
+                    cursor::draw(canvas, &self.base, shape, r, s, alpha);
+                    self.over.push(r.intersect(inside));
+                }
+            });
+        } else {
+            self.motion.hide();
+            self.motion.trail.clear();
+        }
+
+        if let Some(at) = self.bell {
+            let left = 1.0 - now.saturating_duration_since(at).as_secs_f32() / BELL.as_secs_f32();
+            if left > 0.0 {
+                let ink = s.color(Id::Foreground);
+                let all = Rect::new(0, 0, frame.w as i32, frame.h as i32);
+                for i in 0..4 {
+                    canvas.outline(all.inset(i), 0, ink, (left * 255.0) as u32);
+                }
+                self.over.push(all);
+                wakes.push(tick);
+            } else {
+                self.bell = None;
+            }
+        }
+
+        if let Some(splash) = &mut self.splash {
+            let ui = self.ui.get_or_insert_with(UiFont::new);
+            if splash.draw(&mut canvas, &self.base, &frame, s, ui, nib, now) {
+                wakes.push(tick);
+            } else {
+                self.splash = None;
+                self.blink_from = now;
+                wakes.push(now);
+            }
+            self.over.push(splash::area(&frame));
+        }
+
+        self.over.retain(|r| !r.empty());
+        let rects: Vec<_> = merge(areas.iter().chain(&self.over).map(|r| r.intersect(whole)))
+            .into_iter()
+            .filter_map(|r| {
+                Some(softbuffer::Rect {
+                    x: r.x as u32,
+                    y: r.y as u32,
+                    width: NonZeroU32::new(r.w as u32)?,
+                    height: NonZeroU32::new(r.h as u32)?,
+                })
+            })
+            .collect();
+        if !rects.is_empty() {
+            match buf.present_with_damage(&rects) {
+                Ok(()) => self.full = false,
+                Err(_) => self.full = true,
+            }
+        }
+        self.last_frame = now;
+        self.wake = wakes.into_iter().min();
+    }
+
+    // ---- clipboard ----
+
+    fn clipboard(&mut self) -> Option<&mut Clipboard> {
+        if self.clipboard.is_none() {
+            self.clipboard = Clipboard::new().ok();
+        }
+        self.clipboard.as_mut()
+    }
+
+    fn store(&mut self, kind: LinuxClipboardKind, text: String) {
+        if let Some(c) = self.clipboard() {
+            let _ = c.set().clipboard(kind).text(text);
+        }
+    }
+
+    fn read(&mut self, kind: LinuxClipboardKind) -> Option<String> {
+        self.clipboard()?.get().clipboard(kind).text().ok().filter(|t| !t.is_empty())
+    }
+
+    fn copy_selection(&mut self, kind: LinuxClipboardKind) -> bool {
+        let text = self.term.lock().selection_to_string().filter(|t| !t.is_empty());
+        let found = text.is_some();
+        if let Some(text) = text {
+            self.store(kind, text);
+        }
+        found
+    }
+
+    fn paste(&mut self, kind: LinuxClipboardKind) {
+        if let Some(text) = self.read(kind) {
+            let mode = self.mode();
+            self.to_bottom();
+            self.write(input::encode_paste(&text, mode));
+            self.last_key = Some(Instant::now());
+        }
+    }
+
+    fn select_all(&mut self) {
+        let mut term = self.term.lock();
+        let (top, bottom) = (term.topmost_line(), term.bottommost_line());
+        let last = term.last_column();
+        let mut all = Selection::new(SelectionType::Simple, Point::new(top, Column(0)), Side::Left);
+        all.update(Point::new(bottom, last), Side::Right);
+        term.selection = Some(all);
+        drop(term);
+        self.terminal_changed();
+    }
+
+    fn to_bottom(&mut self) {
+        let mut term = self.term.lock();
+        term.selection = None;
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+        }
+        drop(term);
+        self.terminal_changed();
+    }
+
+    // ---- the menu ----
+
+    fn act(&mut self, actions: Vec<Action>) {
+        self.dirty = true;
+        if let Some(m) = &mut self.menu {
+            m.dirty = true;
+        }
+        for action in actions {
+            match action {
+                Action::Changed(ids) => self.apply(&ids),
+                Action::Close => self.close_menu(),
+                Action::CopyText(text) => self.store(LinuxClipboardKind::Clipboard, text),
+                Action::PasteText => {
+                    if let Some(text) = self.read(LinuxClipboardKind::Clipboard) {
+                        let actions = self.panel.paste(&mut self.settings, &text);
+                        self.act(actions);
+                    }
+                }
+                Action::Move => {
+                    if let Some(m) = &self.menu {
+                        let _ = m.window.drag_window();
+                    }
+                }
+                Action::Press(button) => self.press(button),
+            }
+        }
+    }
+
+    fn press(&mut self, button: Button) {
+        let now = Instant::now();
+        match button {
+            Button::Copy => {
+                let copied = self.copy_selection(LinuxClipboardKind::Clipboard);
+                let text = if copied { "Copied." } else { "Highlight some text first, then copy it." };
+                self.panel.say(text.into(), now);
+            }
+            Button::Paste => self.paste(LinuxClipboardKind::Clipboard),
+            Button::CheckUpdates => self.check_updates(false),
+            Button::InstallUpdate => self.install_update(),
+            Button::SelectAll => self.select_all(),
+            Button::Clear => {
+                self.term.lock().grid_mut().clear_history();
+                // Ctrl+L asks the program to clear and redraw itself.
+                self.write(*b"\x0c");
+                self.terminal_changed();
+            }
+            Button::PlayOpening => self.splash = Some(Splash::new()),
+            Button::UseCurrentSize => {
+                let size = self.window_px();
+                self.set(Id::Width, Value::Int(size.width as i32));
+                self.set(Id::Height, Value::Int(size.height as i32));
+                self.panel.say(format!("The starting size is now {} by {}.", size.width, size.height), now);
+            }
+            Button::OpenConfig => {
+                // Make sure there is something to open.
+                self.save();
+                let made = if self.config.exists() { Ok(()) } else { self.settings.save(&self.config, &[]) };
+                let opened = made.and_then(|()| std::process::Command::new("xdg-open").arg(&self.config).spawn());
+                match opened {
+                    Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+                    Err(e) => self.panel.say(format!("The config file could not be opened: {e}"), now),
+                }
+            }
+            Button::ResetPage | Button::ResetAll => {}
+        }
+    }
+
+    // ---- keyboard ----
+
+    fn on_key(&mut self, event: KeyEvent) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        let modifier = matches!(
+            event.logical_key,
+            Key::Named(
+                NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::AltGraph
+                    | NamedKey::CapsLock | NamedKey::NumLock | NamedKey::Meta | NamedKey::Hyper
+            )
+        );
+        if modifier {
+            return;
+        }
+        if self.splash.take().is_some() {
+            self.redraw_all();
+        }
+        let (ctrl, shift) = (self.mods.control_key(), self.mods.shift_key());
+        if ctrl {
+            if let Key::Character(c) = &event.logical_key {
+                match c.as_str() {
+                    "," | "<" => {
+                        self.want_menu = true;
+                        return;
+                    }
+                    "+" | "=" => return self.zoom(1),
+                    "-" => return self.zoom(-1),
+                    "0" if !shift => return self.zoom(0),
+                    _ => {}
+                }
+            }
+        }
+        if event.logical_key == Key::Named(NamedKey::F11) && self.mods.is_empty() {
+            if let Some(w) = &self.window {
+                let on = w.fullscreen().is_some();
+                w.set_fullscreen((!on).then_some(Fullscreen::Borderless(None)));
+            }
+            return;
+        }
+        if ctrl && shift {
+            if let Key::Character(c) = &event.logical_key {
+                match c.to_lowercase().as_str() {
+                    "c" => {
+                        self.copy_selection(LinuxClipboardKind::Clipboard);
+                        return;
+                    }
+                    "v" => return self.paste(LinuxClipboardKind::Clipboard),
+                    _ => {}
+                }
+            }
+        }
+        if shift && !ctrl {
+            let scroll = match event.logical_key {
+                Key::Named(NamedKey::PageUp) => Some(Scroll::PageUp),
+                Key::Named(NamedKey::PageDown) => Some(Scroll::PageDown),
+                Key::Named(NamedKey::Insert) => return self.paste(LinuxClipboardKind::Primary),
+                _ => None,
+            };
+            if let Some(scroll) = scroll {
+                self.term.lock().scroll_display(scroll);
+                return self.terminal_changed();
+            }
+        }
+        let mode = self.mode();
+        let text = event.text_with_all_modifiers();
+        if let Some(bytes) = input::encode_key(&event.logical_key, text, self.mods, mode) {
+            self.to_bottom();
+            self.write(bytes);
+            let now = Instant::now();
+            self.last_key = Some(now);
+            if self.settings.on(Id::BlinkPause) {
+                self.blink_from = now;
+            }
+        }
+    }
+
+    fn zoom(&mut self, by: i32) {
+        let size = match by {
+            0 => default_value(Id::FontSize),
+            _ => Value::Int(self.settings.int(Id::FontSize) + by),
+        };
+        self.set(Id::FontSize, size);
+    }
+
+    // ---- mouse ----
+
+    fn edge(&self) -> Option<ResizeDirection> {
+        let window = self.window.as_ref()?;
+        if self.settings.on(Id::TitleBar) || window.fullscreen().is_some() || window.is_maximized() {
+            return None;
+        }
+        let size = window.inner_size();
+        edge_at(self.mouse, size)
+    }
+
+    /// The strip along the top works as an invisible title bar, even with no padding.
+    fn on_drag_strip(&self) -> bool {
+        let strip = self.frame().origin().max(10) as f64;
+        self.mouse.y < strip && !self.settings.on(Id::TitleBar)
+    }
+
+    fn cell_at(&self) -> (usize, usize) {
+        let edge = self.frame().origin() as f64;
+        let at = |v: f64, size: usize, max: usize| (((v - edge).max(0.0) / size as f64) as usize).min(max - 1);
+        (
+            at(self.mouse.x, self.fonts.cell_w, self.size.cols),
+            at(self.mouse.y, self.fonts.cell_h, self.size.rows),
+        )
+    }
+
+    fn side(&self) -> Side {
+        let left = self.frame().origin() + self.cell_at().0 * self.fonts.cell_w;
+        if self.mouse.x - left as f64 > self.fonts.cell_w as f64 / 2.0 { Side::Right } else { Side::Left }
+    }
+
+    /// Whether the program wants the mouse. Holding shift always selects text.
+    fn reports_mouse(&self, mode: TermMode) -> bool {
+        mode.intersects(TermMode::MOUSE_MODE) && !self.mods.shift_key()
+    }
+
+    fn report(&self, button: u8, pressed: bool, mode: TermMode) {
+        let (col, row) = self.cell_at();
+        if let Some(bytes) = input::encode_mouse(button, pressed, col, row, self.mods, mode) {
+            self.write(bytes);
+        }
+    }
+
+    fn on_button(&mut self, state: ElementState, button: MouseButton) {
+        let code = match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            _ => return,
+        };
+        let pressed = state == ElementState::Pressed;
+        if pressed && self.splash.take().is_some() {
+            self.redraw_all();
+        }
+        let mode = self.mode();
+        // A release goes wherever its press went.
+        if !pressed {
+            if self.held == Some(code) {
+                self.held = None;
+                self.report(code, false, mode);
+            } else if code == 0 && self.selecting {
+                self.selecting = false;
+                self.copy_selection(LinuxClipboardKind::Primary);
+                if self.settings.on(Id::CopyOnSelect) {
+                    self.copy_selection(LinuxClipboardKind::Clipboard);
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+        if code == 0 {
+            let window = self.window.clone().unwrap();
+            if let Some(edge) = self.edge() {
+                let _ = window.drag_resize_window(edge);
+                return;
+            }
+        }
+        let reports = self.reports_mouse(mode);
+        if code == 2 && !(reports && self.settings.on(Id::RightClickApps)) {
+            self.want_menu = true;
+            return;
+        }
+        if code == 0 && self.on_drag_strip() {
+            let _ = self.window.clone().unwrap().drag_window();
+            return;
+        }
+        if reports {
+            self.held = Some(code);
+            return self.report(code, true, mode);
+        }
+        match code {
+            0 => self.start_selection(),
+            1 if self.settings.on(Id::MiddlePaste) => self.paste(LinuxClipboardKind::Primary),
+            _ => {}
+        }
+    }
+
+    fn start_selection(&mut self) {
+        let cell = self.cell_at();
+        let now = Instant::now();
+        let count = match self.last_click {
+            Some((at, c, n)) if c == cell && now - at < DOUBLE_CLICK => n % 3 + 1,
+            _ => 1,
+        };
+        self.last_click = Some((now, cell, count));
+        let kind = match count {
+            2 => SelectionType::Semantic,
+            3 => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        let side = self.side();
+        let mut term = self.term.lock();
+        let point = Point::new(Line(cell.1 as i32 - term.grid().display_offset() as i32), Column(cell.0));
+        term.selection = Some(Selection::new(kind, point, side));
+        drop(term);
+        self.selecting = true;
+        self.terminal_changed();
+    }
+
+    fn set_icon(&mut self, icon: CursorIcon) {
+        if self.icon != Some(icon) {
+            self.icon = Some(icon);
+            if let Some(w) = &self.window {
+                w.set_cursor(icon);
+            }
+        }
+    }
+
+    fn on_move(&mut self, position: PhysicalPosition<f64>) {
+        self.mouse = position;
+        let icon = match self.edge() {
+            Some(edge) if !self.selecting => edge.into(),
+            _ if self.on_drag_strip() => CursorIcon::Default,
+            _ => CursorIcon::Text,
+        };
+        self.set_icon(icon);
+        let cell = self.cell_at();
+        if self.selecting {
+            let side = self.side();
+            let mut term = self.term.lock();
+            let point = Point::new(Line(cell.1 as i32 - term.grid().display_offset() as i32), Column(cell.0));
+            if let Some(selection) = &mut term.selection {
+                selection.update(point, side);
+            }
+            drop(term);
+            self.terminal_changed();
+        } else if cell != self.cell {
+            let mode = self.mode();
+            let wanted = mode.contains(TermMode::MOUSE_MOTION)
+                || (mode.contains(TermMode::MOUSE_DRAG) && self.held.is_some());
+            if wanted && self.reports_mouse(mode) {
+                self.report(32 + self.held.unwrap_or(3), true, mode);
+            }
+        }
+        self.cell = cell;
+    }
+
+    fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        let speed = self.settings.int(Id::ScrollSpeed) as f64;
+        let notches = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y as f64,
+            MouseScrollDelta::PixelDelta(p) => p.y / self.fonts.cell_h as f64 / speed,
+        };
+        self.wheel += notches * speed;
+        let lines = self.wheel.trunc() as i32;
+        self.wheel -= lines as f64;
+        if lines == 0 {
+            return;
+        }
+        let mode = self.mode();
+        if self.reports_mouse(mode) {
+            for _ in 0..(lines.unsigned_abs().div_ceil(speed as u32)) {
+                self.report(if lines > 0 { 64 } else { 65 }, true, mode);
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !self.mods.shift_key() {
+            let arrow: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            self.write(arrow.repeat(lines.unsigned_abs() as usize));
+        } else {
+            self.term.lock().scroll_display(Scroll::Delta(lines));
+            self.terminal_changed();
+        }
+    }
+}
+
+/// The edge of a window this size that the pointer is on.
+fn edge_at(mouse: PhysicalPosition<f64>, size: PhysicalSize<u32>) -> Option<ResizeDirection> {
+    let (x, y) = (mouse.x, mouse.y);
+    let (n, s) = (y < RESIZE_GRIP, y >= size.height as f64 - RESIZE_GRIP);
+    let (w, e) = (x < RESIZE_GRIP, x >= size.width as f64 - RESIZE_GRIP);
+    Some(match (n, s, w, e) {
+        (true, _, true, _) => ResizeDirection::NorthWest,
+        (true, _, _, true) => ResizeDirection::NorthEast,
+        (_, true, true, _) => ResizeDirection::SouthWest,
+        (_, true, _, true) => ResizeDirection::SouthEast,
+        (true, ..) => ResizeDirection::North,
+        (_, true, ..) => ResizeDirection::South,
+        (_, _, true, _) => ResizeDirection::West,
+        (_, _, _, true) => ResizeDirection::East,
+        _ => return None,
+    })
+}
+
+fn rect_of(window: &Window) -> Option<Rect> {
+    let (at, size) = (window.outer_position().ok()?, window.inner_size());
+    Some(Rect::new(at.x, at.y, size.width as i32, size.height as i32))
+}
+
+/// Notes where a window is. While it fills the screen, where it was before is kept.
+fn remember(window: &Window, place: &mut Option<Place>) {
+    if window.is_minimized() == Some(true) || window.fullscreen().is_some() {
+        return;
+    }
+    let maximized = window.is_maximized();
+    match place {
+        Some(p) if maximized => p.maximized = true,
+        _ => *place = rect_of(window).map(|rect| Place { rect, maximized }),
+    }
+}
+
+pub fn screens(el: &ActiveEventLoop) -> Vec<Rect> {
+    let found: Vec<Rect> = el
+        .available_monitors()
+        .map(|m| Rect::new(m.position().x, m.position().y, m.size().width as i32, m.size().height as i32))
+        .filter(|r| !r.empty())
+        .collect();
+    if !found.is_empty() {
+        return found;
+    }
+    // Virtual machines and remote desktops do not always list any monitors.
+    use x11rb::connection::Connection;
+    x11rb::connect(None)
+        .ok()
+        .and_then(|(conn, n)| {
+            let root = conn.setup().roots.get(n)?;
+            Some(Rect::new(0, 0, root.width_in_pixels as i32, root.height_in_pixels as i32))
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Joins overlapping areas, so that nothing is sent to the screen twice.
+fn merge(areas: impl Iterator<Item = Rect>) -> Vec<Rect> {
+    let mut out: Vec<Rect> = vec![];
+    for mut r in areas.filter(|r| !r.empty()) {
+        while let Some(i) = out.iter().position(|o| !o.intersect(r).empty()) {
+            r = r.union(out.swap_remove(i));
+        }
+        out.push(r);
+    }
+    out
+}
+
+impl ApplicationHandler<AppEvent> for Quill {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let s = &self.settings;
+        let size = PhysicalSize::new(s.int(Id::Width) as u32, s.int(Id::Height) as u32);
+        let remembered = self.places.main.filter(|_| s.on(Id::Remember));
+        let mut attrs = Window::default_attributes()
+            .with_title(TITLE)
+            .with_name("quill", "quill")
+            .with_window_icon(Icon::from_rgba(logo::icon(64), 64, 64).ok())
+            .with_decorations(s.on(Id::TitleBar))
+            .with_min_inner_size(PhysicalSize::new(320, 200))
+            .with_inner_size(size);
+        if let Some(p) = remembered {
+            let r = place::fit(p.rect, &screens(el));
+            attrs = attrs.with_inner_size(PhysicalSize::new(r.w as u32, r.h as u32));
+            // A second window is left for the desktop to place, so it does not hide the first.
+            if self.places.first() {
+                attrs = attrs.with_position(PhysicalPosition::new(r.x, r.y)).with_maximized(p.maximized);
+            }
+        }
+        let window = match el.create_window(attrs) {
+            Ok(window) => Rc::new(window),
+            Err(e) => {
+                eprintln!("quill: could not open a window: {e}");
+                return el.exit();
+            }
+        };
+        let surface = softbuffer::Context::new(window.clone())
+            .and_then(|context| softbuffer::Surface::new(&context, window.clone()));
+        match surface {
+            Ok(surface) => self.surface = Some(surface),
+            Err(e) => {
+                eprintln!("quill: could not draw to the window: {e}");
+                return el.exit();
+            }
+        }
+        self.window = Some(window);
+        if self.settings.on(Id::OnTop) {
+            self.apply_level();
+        }
+        if self.settings.int(Id::Opacity) < 100 {
+            self.apply_opacity();
+        }
+        self.resize();
+        self.daily_check();
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, event: AppEvent) {
+        let event = match event {
+            AppEvent::Term(event) => event,
+            AppEvent::Update(repo, status) => {
+                // The repository may have been changed while this was on its way.
+                let same = update::repository(self.settings.text(Id::Repository)) == Some(repo);
+                let keep = same || matches!(status, Status::Installed(_));
+                self.update = if keep { status } else { Status::Idle };
+                if let Some(m) = &mut self.menu {
+                    m.dirty = true;
+                }
+                return;
+            }
+        };
+        match event {
+            TermEvent::Wakeup => self.terminal_changed(),
+            TermEvent::PtyWrite(text) => self.write(text),
+            TermEvent::Title(title) => {
+                if let Some(w) = &self.window {
+                    w.set_title(&title)
+                }
+            }
+            TermEvent::ResetTitle => {
+                if let Some(w) = &self.window {
+                    w.set_title(TITLE)
+                }
+            }
+            TermEvent::ClipboardStore(ClipboardType::Clipboard, text) => self.store(LinuxClipboardKind::Clipboard, text),
+            TermEvent::ClipboardStore(ClipboardType::Selection, text) => self.store(LinuxClipboardKind::Primary, text),
+            TermEvent::ColorRequest(i, format) => {
+                let set = self.term.lock().colors()[i];
+                let color = set.unwrap_or_else(|| {
+                    let c = self.palette.get(i);
+                    Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 }
+                });
+                self.write(format(color));
+            }
+            TermEvent::TextAreaSizeRequest(format) => self.write(format(window_size(self.size, &self.fonts))),
+            TermEvent::Bell if self.settings.int(Id::Bell) == 1 => {
+                self.bell = Some(Instant::now());
+                self.dirty = true;
+            }
+            TermEvent::Exit | TermEvent::ChildExit(_) => el.exit(),
+            _ => {}
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.window.as_ref().is_none_or(|w| w.id() != id) {
+            if self.menu.as_ref().is_some_and(|m| m.window.id() == id) {
+                self.menu_event(event);
+            }
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Moved(_) => self.places_at = Some(Instant::now() + SETTLED),
+            WindowEvent::Resized(_) => {
+                self.places_at = Some(Instant::now() + SETTLED);
+                self.resize()
+            }
+            // Quill draws from its own loop, so this is always the server asking for a repaint.
+            WindowEvent::RedrawRequested => self.redraw_all(),
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                self.blink_from = Instant::now();
+                if self.mode().contains(TermMode::FOCUS_IN_OUT) {
+                    self.write(if focused { "\x1b[I" } else { "\x1b[O" });
+                }
+                self.dirty = true;
+            }
+            WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.on_key(event),
+            WindowEvent::MouseInput { state, button, .. } => self.on_button(state, button),
+            WindowEvent::CursorMoved { position, .. } => self.on_move(position),
+            WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
+            _ => {}
+        }
+    }
+
+    /// Everything queued has been handled: draw now, or wait until there is a reason to.
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if std::mem::take(&mut self.want_menu) {
+            self.open_menu(el);
+        }
+        let now = Instant::now();
+        if self.places_at.is_some_and(|t| t <= now) {
+            self.remember_main();
+            self.remember_menu();
+            self.save_places();
+        }
+        if self.save_at.is_some_and(|t| t <= now) {
+            self.save();
+        }
+        if self.wake.is_some_and(|t| t <= now) {
+            self.dirty = true;
+        }
+        let next = self.last_frame + Duration::from_micros(1_000_000 / self.settings.fps() as u64);
+        if self.dirty && now >= next {
+            self.draw();
+        }
+        let wake = if self.dirty { Some(next) } else { self.wake };
+        let menu = self.draw_menu(now);
+        match [wake, menu, self.save_at, self.places_at].into_iter().flatten().min() {
+            Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => el.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.shut_down();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merging_covers_everything_once() {
+        let r = Rect::new;
+        let merged = merge([r(0, 0, 10, 10), r(50, 0, 5, 5), r(5, 5, 10, 10), r(0, 0, 0, 9), r(14, 14, 40, 2)].into_iter());
+        for (i, a) in merged.iter().enumerate() {
+            for b in &merged[i + 1..] {
+                assert!(a.intersect(*b).empty());
+            }
+        }
+        for (x, y) in [(0, 0), (14, 14), (52, 2), (53, 15)] {
+            assert!(merged.iter().any(|r| r.contains(x, y)));
+        }
+    }
+}
