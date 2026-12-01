@@ -1,6 +1,6 @@
 [package]
 name = "quill"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2021"
 rust-version = "1.89"
 description = "A small, fast, black and white terminal with a ninja trail"

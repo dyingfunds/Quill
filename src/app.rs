@@ -1,6 +1,6 @@
 //! The window: input goes in, frames come out.
 
-use crate::canvas::{Canvas, Rect};
+use crate::canvas::{ease_out, Canvas, Rect};
 use crate::clip::Clip;
 use crate::cursor::{self, Look, Motion, Shape};
 use crate::font::{self, Fonts, UiFont};
@@ -551,7 +551,7 @@ impl Quill {
         }
 
         if let Some(at) = self.bell {
-            let left = 1.0 - now.saturating_duration_since(at).as_secs_f32() / BELL.as_secs_f32();
+            let left = 1.0 - ease_out(now.saturating_duration_since(at).as_secs_f32() / BELL.as_secs_f32());
             if left > 0.0 {
                 let ink = s.color(Id::Foreground);
                 let all = Rect::new(0, 0, frame.w as i32, frame.h as i32);

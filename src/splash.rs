@@ -1,6 +1,6 @@
 //! The opening animation. The shell starts behind it, so it never slows anything down.
 
-use crate::canvas::{blend, part, smooth, Canvas, Mix, Rect};
+use crate::canvas::{blend, ease_out, part, Canvas, Mix, Rect};
 use crate::cursor::{Look, Trail};
 use crate::logo;
 use crate::render::Frame;
@@ -56,7 +56,7 @@ impl Splash {
         &mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings,
         nib: Option<(f32, f32)>, changed: &[Rect], t: f32, now: Instant,
     ) -> Rect {
-        let seen = smooth(part(t, 0.84, 1.0));
+        let seen = ease_out(part(t, 0.84, 1.0));
         let little = seen == 0.0 && self.hidden == Some(*frame);
         if little {
             for r in changed {
@@ -69,11 +69,11 @@ impl Splash {
         let whole = |r: Rect| if little { r } else { frame.inside() };
         let l = Layout::new(frame, s);
         let ink = s.color(Id::Foreground);
-        let fly = smooth(part(t, 0.66, 0.92));
-        let gone = 1.0 - part(t, 0.92, 1.0);
+        let fly = ease_out(part(t, 0.66, 0.92));
+        let gone = 1.0 - ease_out(part(t, 0.92, 1.0));
         if fly <= 0.0 {
-            let shaft = smooth(part(t, 0.0, 0.26));
-            let vanes = smooth(part(t, 0.16, 0.46));
+            let shaft = ease_out(part(t, 0.0, 0.26));
+            let vanes = ease_out(part(t, 0.16, 0.46));
             return whole(logo::draw_growing(canvas, logo::centered(l.x, l.y, l.size), ink, shaft, vanes));
         }
         let from = logo::nib_when_centered(l.x, l.y, l.size);
@@ -99,12 +99,11 @@ impl Splash {
     fn slice(&mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, t: f32) {
         let l = Layout::new(frame, s);
         let (bg, ink) = (s.color(Id::Background), s.color(Id::Foreground));
-        let cut = smooth(part(t, 0.5, 0.6));
-        let open = part(t, 0.6, 1.0);
-        let open = open * open;
+        let cut = ease_out(part(t, 0.5, 0.6));
+        let open = ease_out(part(t, 0.6, 1.0));
         if open <= 0.0 {
             canvas.fill(canvas.clip, bg);
-            let appear = smooth(part(t, 0.0, 0.28));
+            let appear = ease_out(part(t, 0.0, 0.28));
             logo::draw(canvas, logo::centered(l.x, l.y + (1.0 - appear) * 14.0, l.size), ink, appear);
         } else {
             if self.cover_for != Some((*frame, bg)) {
@@ -131,7 +130,7 @@ impl Splash {
             });
         }
         // The blade itself, swept along the cut and gone soon after.
-        let left = 1.0 - part(t, 0.6, 0.74);
+        let left = 1.0 - ease_out(part(t, 0.6, 0.74));
         if cut > 0.0 && left > 0.0 {
             let (w, h) = (frame.w as f32, frame.h as f32);
             let at = |k: f32| (w * k, h * (1.0 - k));
@@ -156,10 +155,10 @@ impl Splash {
 }
 
 fn fade(canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, t: f32) {
-    reveal(canvas, base, s, smooth(part(t, 0.72, 1.0)));
+    reveal(canvas, base, s, ease_out(part(t, 0.72, 1.0)));
     let l = Layout::new(frame, s);
     let ink = s.color(Id::Foreground);
-    let a = smooth(part(t, 0.0, 0.3)) * (1.0 - smooth(part(t, 0.68, 0.9)));
+    let a = ease_out(part(t, 0.0, 0.3)) * (1.0 - ease_out(part(t, 0.68, 0.9)));
     logo::draw(canvas, logo::centered(l.x, l.y, l.size), ink, a);
 }
 

@@ -230,10 +230,10 @@ fn coverage(r: Rect, radius: f32, x: i32, y: i32) -> f32 {
     (radius - dx.hypot(dy) + 0.5).clamp(0.0, 1.0)
 }
 
-/// Eases in and out.
-pub fn smooth(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+/// Starts fast and settles gently. For everything that enters or leaves the screen.
+pub fn ease_out(t: f32) -> f32 {
+    let left = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - left * left
 }
 
 /// How far `t` is through `from..to`, from 0 to 1.
@@ -244,6 +244,14 @@ pub fn part(t: f32, from: f32, to: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn easing_out_starts_fast_and_slows_down_all_the_way() {
+        assert_eq!([ease_out(-1.0), ease_out(0.0), ease_out(1.0), ease_out(2.0)], [0.0, 0.0, 1.0, 1.0]);
+        let steps: Vec<f32> = (0..20).map(|i| ease_out((i + 1) as f32 / 20.0) - ease_out(i as f32 / 20.0)).collect();
+        assert!(steps.windows(2).all(|w| w[0] > w[1] && w[1] > 0.0));
+        assert!(ease_out(0.5) > 0.7);
+    }
 
     #[test]
     fn blending_hits_both_ends() {

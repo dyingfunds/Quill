@@ -1,6 +1,6 @@
 //! The gliding cursor and the ninja trail behind it.
 
-use crate::canvas::{Canvas, Mix, Rect};
+use crate::canvas::{ease_out, Canvas, Mix, Rect};
 use crate::settings::{Id, Settings};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -132,7 +132,7 @@ impl Trail {
         let mut area = Rect::default();
         for s in &self.sparks {
             let t = now.saturating_duration_since(s.born).as_secs_f32();
-            let left = 1.0 - t / SPARK_LIFE;
+            let left = 1.0 - ease_out(t / SPARK_LIFE);
             let drag = t * (1.0 - t);
             let (x, y) = (s.x + s.vx * drag, s.y + s.vy * drag + look.half.1 * 6.0 * t * t);
             let r = 0.6 + left;
@@ -175,7 +175,7 @@ impl Trail {
             // 0 at the tail, 1 at the cursor.
             let along = (walked / total).clamp(0.0, 1.0);
             let age = (now.saturating_duration_since(s.at).as_secs_f32() / look.length.as_secs_f32()).min(1.0);
-            let left = 1.0 - age;
+            let left = 1.0 - ease_out(age);
             // As wide as the cursor looks from the direction it is moving in.
             let full = (nx.abs() * look.half.0 + ny.abs() * look.half.1).max(1.0);
             let (half, alpha) = match look.style {

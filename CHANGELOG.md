@@ -2,6 +2,13 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.10] - 2026-12-01
+
+### Changed
+
+- Everything that enters or leaves the screen now starts fast and settles gently: all three opening animations,
+  the trail, its sparks, and the flash for the bell.
+
 ## [0.2.9] - 2026-12-01
 
 ### Added
@@ -100,6 +107,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.10]: https://github.com/dyingfunds/Quill/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/dyingfunds/Quill/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/dyingfunds/Quill/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/dyingfunds/Quill/compare/v0.2.6...v0.2.7
