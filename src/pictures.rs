@@ -1,4 +1,4 @@
-//! Pictures, sent with the Kitty graphics protocol.
+//! Pictures, sent with the Kitty graphics protocol or iTerm's inline images.
 //!
 //! Where a picture is shown is written into the terminal's own cells: each one it covers holds `MARK`, with
 //! the placement's number as its text color, and its row and column within the picture as its underline
@@ -49,21 +49,36 @@ enum At {
     Text,
     Escape,
     Start,
+    /// How much of `INLINE` has matched.
+    Inline(usize),
     Command,
     CommandEscape,
 }
 
-/// Separates picture commands, `ESC _ G ... ESC \`, from everything else.
+/// How an iTerm picture starts, after its `ESC ]`.
+const INLINE: &[u8] = b"1337;File=";
+
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub enum Part {
+    #[default]
+    Text,
+    Kitty,
+    Inline,
+}
+
+/// Separates picture commands, `ESC _ G ... ESC \` and `ESC ] 1337 ; File= ... BEL`, from everything else.
 #[derive(Default)]
 pub struct Splitter {
     at: At,
+    /// What kind of command is being read.
+    kind: Part,
     command: Vec<u8>,
     too_long: bool,
 }
 
 impl Splitter {
-    /// Calls `f` with each piece, and whether it is a command.
-    pub fn split(&mut self, bytes: &[u8], mut f: impl FnMut(&[u8], bool)) {
+    /// Calls `f` with each piece, and what it is.
+    pub fn split(&mut self, bytes: &[u8], mut f: impl FnMut(&[u8], Part)) {
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
@@ -71,7 +86,7 @@ impl Splitter {
                 At::Text => {
                     let end = text_end(bytes, i);
                     if end > i {
-                        f(&bytes[i..end], false);
+                        f(&bytes[i..end], Part::Text);
                     }
                     i = end;
                     if i < bytes.len() {
@@ -83,25 +98,46 @@ impl Splitter {
                     self.at = At::Start;
                     i += 1;
                 }
+                At::Escape if b == b']' => {
+                    self.at = At::Inline(0);
+                    i += 1;
+                }
                 At::Escape if b == 0x1b => i += 1,
                 // Not for us after all, so hand over what was held back.
                 At::Escape => {
-                    f(b"\x1b", false);
+                    f(b"\x1b", Part::Text);
                     self.at = At::Text;
                     i += self.one(bytes, i, &mut f);
                 }
+                At::Inline(n) if b == INLINE[n] => {
+                    i += 1;
+                    self.at = At::Inline(n + 1);
+                    if n + 1 == INLINE.len() {
+                        self.at = At::Command;
+                        self.kind = Part::Inline;
+                        self.command.clear();
+                        self.too_long = false;
+                    }
+                }
+                At::Inline(n) => {
+                    f(b"\x1b]", Part::Text);
+                    f(&INLINE[..n], Part::Text);
+                    self.at = At::Text;
+                }
                 At::Start if b == b'G' => {
                     self.at = At::Command;
+                    self.kind = Part::Kitty;
                     self.command.clear();
                     self.too_long = false;
                     i += 1;
                 }
                 At::Start => {
-                    f(b"\x1b_", false);
+                    f(b"\x1b_", Part::Text);
                     self.at = At::Text;
                 }
                 At::Command => {
-                    let stop = |b: &u8| matches!(*b, 0x1b | 0x18 | 0x1a);
+                    let inline = self.kind == Part::Inline;
+                    let stop = |b: &u8| matches!(*b, 0x1b | 0x18 | 0x1a) || (inline && *b == 0x07);
                     let end = bytes[i..].iter().position(stop).map_or(bytes.len(), |n| i + n);
                     if self.command.len() + end - i > MAX_COMMAND {
                         self.too_long = true;
@@ -112,19 +148,17 @@ impl Splitter {
                     }
                     i = end;
                     if i < bytes.len() {
-                        // Anything but an escape cancels it.
-                        self.at = if bytes[i] == 0x1b { At::CommandEscape } else { At::Text };
+                        match bytes[i] {
+                            0x1b => self.at = At::CommandEscape,
+                            0x07 => self.finish(&mut f),
+                            // Cancelled.
+                            _ => self.at = At::Text,
+                        }
                         i += 1;
                     }
                 }
                 At::CommandEscape if b == b'\\' => {
-                    if !self.too_long {
-                        f(&self.command, true);
-                    }
-                    if self.command.capacity() > 1 << 16 {
-                        self.command = Vec::new();
-                    }
-                    self.at = At::Text;
+                    self.finish(&mut f);
                     i += 1;
                 }
                 At::CommandEscape => self.at = At::Escape,
@@ -132,21 +166,31 @@ impl Splitter {
         }
     }
 
+    fn finish(&mut self, f: &mut impl FnMut(&[u8], Part)) {
+        if !self.too_long {
+            f(&self.command, self.kind);
+        }
+        if self.command.capacity() > 1 << 16 {
+            self.command = Vec::new();
+        }
+        self.at = At::Text;
+    }
+
     /// The byte after an escape that was not ours goes out with the text that follows it.
-    fn one(&self, bytes: &[u8], i: usize, f: &mut impl FnMut(&[u8], bool)) -> usize {
+    fn one(&self, bytes: &[u8], i: usize, f: &mut impl FnMut(&[u8], Part)) -> usize {
         let end = text_end(bytes, i);
-        f(&bytes[i..end], false);
+        f(&bytes[i..end], Part::Text);
         end - i
     }
 }
 
-/// Where to stop: at the escape of an `ESC _`, or at one that ends the piece and so may become one.
+/// Where to stop: at the escape of an `ESC _` or `ESC ]`, or at one that ends the piece and so may become one.
 /// Text is not cut at other escapes, since that makes printing a lot of it noticeably slower.
 fn text_end(bytes: &[u8], from: usize) -> usize {
     let mut i = from;
     while let Some(n) = bytes[i..].iter().position(|b| *b == 0x1b) {
         match bytes.get(i + n + 1) {
-            None | Some(b'_') => return i + n,
+            None | Some(b'_' | b']') => return i + n,
             Some(0x1b) => i += n + 1,
             Some(_) => i += n + 2,
         }
@@ -196,6 +240,68 @@ pub struct Pixels {
 pub struct Ready {
     keys: Keys,
     pixels: Result<Option<Pixels>, &'static str>,
+    inline: Option<Inline>,
+}
+
+/// A length iTerm's way.
+#[derive(Clone, Copy, Default)]
+enum Length {
+    #[default]
+    Auto,
+    Cells(f32),
+    Pixels(f32),
+    Percent(f32),
+}
+
+impl Length {
+    fn parse(text: &str) -> Length {
+        let number = |t: &str| t.parse::<f32>().ok().filter(|n| *n > 0.0 && *n < 1e5);
+        let found = match (text.strip_suffix("px"), text.strip_suffix('%')) {
+            (Some(n), _) => number(n).map(Length::Pixels),
+            (_, Some(n)) => number(n).map(Length::Percent),
+            _ => number(text).map(Length::Cells),
+        };
+        found.unwrap_or_default()
+    }
+
+    fn pixels(self, cell: f32, cells: usize) -> Option<f32> {
+        let whole = cell * cells as f32;
+        let px = match self {
+            Length::Auto => return None,
+            Length::Cells(n) => n * cell,
+            Length::Pixels(n) => n,
+            Length::Percent(n) => n / 100.0 * whole,
+        };
+        Some(px.clamp(1.0, cell * MAX_CELLS as f32))
+    }
+}
+
+/// How an iTerm picture wants to be shown.
+#[derive(Clone, Copy)]
+struct Inline {
+    w: Length,
+    h: Length,
+    keep_shape: bool,
+}
+
+impl Inline {
+    /// The size of the picture and of the space it gets, in pixels.
+    fn size(&self, w: f32, h: f32, cell: (f32, f32), grid: (usize, usize)) -> (f32, f32, f32, f32) {
+        let most = cell.0 * grid.0 as f32;
+        match (self.w.pixels(cell.0, grid.0), self.h.pixels(cell.1, grid.1)) {
+            (None, None) => {
+                let scale = (most / w).min(1.0);
+                (w * scale, h * scale, w * scale, h * scale)
+            }
+            (Some(bw), None) => (bw, bw * h / w, bw, bw * h / w),
+            (None, Some(bh)) => (bh * w / h, bh, bh * w / h, bh),
+            (Some(bw), Some(bh)) if self.keep_shape => {
+                let scale = (bw / w).min(bh / h);
+                (w * scale, h * scale, bw, bh)
+            }
+            (Some(bw), Some(bh)) => (bw, bh, bw, bh),
+        }
+    }
 }
 
 fn decode(keys: &Keys, data: Vec<u8>) -> Result<Pixels, &'static str> {
@@ -233,6 +339,27 @@ fn decode(keys: &Keys, data: Vec<u8>) -> Result<Pixels, &'static str> {
 
 fn check_size(w: u32, h: u32) -> Option<()> {
     (w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && w as usize * h as usize <= MAX_PIXELS).then_some(())
+}
+
+/// Recognized by how they start.
+fn decode_file(data: &[u8]) -> Option<Pixels> {
+    if data.starts_with(&[0xff, 0xd8]) { decode_jpeg(data) } else { decode_png(data) }
+}
+
+fn decode_jpeg(data: &[u8]) -> Option<Pixels> {
+    use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGB)
+        .set_max_width(MAX_SIDE as usize)
+        .set_max_height(MAX_SIDE as usize);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
+    decoder.decode_headers().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    check_size(w as u32, h as u32)?;
+    let rgb = decoder.decode().ok()?;
+    let color = |p: &[u8]| 0xff000000 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+    let data: Vec<u32> = rgb.chunks_exact(3).map(color).collect();
+    (data.len() == w * h).then_some(Pixels { w, h, data })
 }
 
 fn decode_png(data: &[u8]) -> Option<Pixels> {
@@ -423,7 +550,9 @@ impl Store {
         }
     }
 
-    fn place<T: EventListener>(&mut self, image: u64, keys: &Keys, term: &mut Term<T>) -> Result<(), &'static str> {
+    fn place<T: EventListener>(
+        &mut self, image: u64, keys: &Keys, inline: Option<Inline>, term: &mut Term<T>,
+    ) -> Result<(), &'static str> {
         if keys.get(b'P') != 0 {
             return Err("EINVAL:relative placements are not supported");
         }
@@ -456,6 +585,11 @@ impl Store {
             let scale = (cols as f32 * cw / pw_f).min(rows as f32 * ch / ph_f);
             (w, h) = (pw_f * scale / cw, ph_f * scale / ch);
             (x, y) = ((cols as f32 - w) / 2.0, (rows as f32 - h) / 2.0);
+        }
+        let (mut cols, mut rows) = (cols, rows);
+        if let Some(inline) = inline {
+            let (sw, sh, bw, bh) = inline.size(pw_f, ph_f, (cw, ch), (term.columns(), term.screen_lines()));
+            (w, h, cols, rows) = (sw / cw, sh / ch, cells(bw / cw), cells(bh / ch));
         }
         let id = keys.get(b'p');
         if id != 0 {
@@ -613,12 +747,30 @@ impl Pictures {
             true => decode(&keys, data).map(Some),
             false => Ok(None),
         };
-        Some(Ready { keys, pixels })
+        Some(Ready { keys, pixels, inline: None })
+    }
+
+    /// Takes one of iTerm's pictures: what it says about itself, a colon, and the file's contents.
+    pub fn receive_inline(&self, command: &[u8]) -> Option<Ready> {
+        let split = command.iter().position(|b| *b == b':')?;
+        let about = std::str::from_utf8(&command[..split]).ok()?;
+        let get = |name: &str| about.split(';').filter_map(|p| p.split_once('=')).find(|p| p.0 == name).map(|p| p.1);
+        // Without this it is a download, which Quill does not do.
+        if get("inline") != Some("1") {
+            return None;
+        }
+        let inline = Inline {
+            w: Length::parse(get("width").unwrap_or("")),
+            h: Length::parse(get("height").unwrap_or("")),
+            keep_shape: get("preserveAspectRatio") != Some("0"),
+        };
+        let pixels = decode_file(&BASE64.decode(&command[split + 1..]).ok()?)?;
+        Some(Ready { keys: Keys::parse(b"a=T,q=2"), pixels: Ok(Some(pixels)), inline: Some(inline) })
     }
 
     /// Does what the command asked. Returns what to answer the program, if anything.
     pub fn carry_out<T: EventListener>(&self, ready: Ready, term: &mut Term<T>) -> Option<String> {
-        let Ready { mut keys, pixels } = ready;
+        let Ready { mut keys, pixels, inline } = ready;
         let mut store = self.store();
         let action = keys.letter(b'a', b't');
         let result = match (action, pixels) {
@@ -632,13 +784,13 @@ impl Pictures {
                     keys.values.insert(b'i', id);
                 }
                 let image = store.add(id, number, pixels);
-                if action == b'T' { store.place(image, &keys, term) } else { Ok(()) }
+                if action == b'T' { store.place(image, &keys, inline, term) } else { Ok(()) }
             }
             (b'p', _) => match store.find(&keys) {
                 Some(image) => {
                     let id = store.images[&image].id;
                     keys.values.insert(b'i', id);
-                    store.place(image, &keys, term)
+                    store.place(image, &keys, None, term)
                 }
                 None => Err("ENOENT:no such picture"),
             },
@@ -923,23 +1075,23 @@ mod tests {
 
     #[test]
     fn commands_are_found_however_the_output_is_cut_up() {
-        let all = b"a\x1b[1mb\x1b_Ga=q;AAAA\x1b\\c\x1b_other\x1b\\\x1b]0;t\x07\x1b_Gx\x1b\\\x1b_Gcut\x18d\x1b_Gcut\x1b[2mz";
+        let all = b"a\x1b[1mb\x1b_Ga=q;AAAA\x1b\\c\x1b_other\x1b\\\x1b]0;t\x07\x1b]1337;Fi\x07\x1b_Gx\x1b\\\x1b]1337;File=a:b\x07\x1b]1337;File=c\x1b\\\x1b_Gcut\x18d\x1b_Gcut\x1b[2mz";
         let run = |size: usize| {
             let (mut text, mut commands) = (vec![], vec![]);
             let mut s = Splitter::default();
             for piece in all.chunks(size) {
-                s.split(piece, |b, command| if command { commands.push(b.to_vec()) } else { text.extend_from_slice(b) });
+                s.split(piece, |b, part| if part != Part::Text { commands.push(b.to_vec()) } else { text.extend_from_slice(b) });
             }
             (text, commands)
         };
         let whole = run(all.len());
-        assert_eq!(whole.1, [b"a=q;AAAA".to_vec(), b"x".to_vec()]);
-        assert_eq!(whole.0, b"a\x1b[1mbc\x1b_other\x1b\\\x1b]0;t\x07d\x1b[2mz");
+        assert_eq!(whole.1, [b"a=q;AAAA".to_vec(), b"x".to_vec(), b"a:b".to_vec(), b"c".to_vec()]);
+        assert_eq!(whole.0, b"a\x1b[1mbc\x1b_other\x1b\\\x1b]0;t\x07\x1b]1337;Fi\x07d\x1b[2mz");
         for size in 1..all.len() {
             assert!(run(size) == whole, "pieces of {size}");
         }
         let mut found = vec![];
-        Splitter::default().split(b"\x1b\x1b_Gx\x1b\\", |b, command| found.extend(command.then(|| b.to_vec())));
+        Splitter::default().split(b"\x1b\x1b_Gx\x1b\\", |b, part| found.extend((part == Part::Kitty).then(|| b.to_vec())));
         assert_eq!(found, [b"x"], "an escape before it makes no difference");
     }
 
@@ -1023,6 +1175,61 @@ mod tests {
         b.feed(b"\x1b[H");
         b.show("", 10, 20);
         assert_eq!((b.count(), b.tile(1, 1)), ((2, 2), Some((1, 1))), "one that still shows is kept");
+    }
+
+    #[test]
+    fn inline_pictures() {
+        let file = png(40, 40, png::ColorType::Grayscale, png::BitDepth::Eight, &[9; 1600]);
+        for (about, cols, rows, w, h) in [
+            ("inline=1", 4, 2, 4.0, 2.0),
+            ("inline=1;width=8", 8, 4, 8.0, 4.0),
+            ("inline=1;height=1", 2, 1, 2.0, 1.0),
+            ("inline=1;width=20px;height=auto", 2, 1, 2.0, 1.0),
+            ("inline=1;width=50%", 10, 5, 10.0, 5.0),
+            ("inline=1;width=8;height=2", 8, 2, 4.0, 2.0),
+            ("inline=1;width=8;height=2;preserveAspectRatio=0", 8, 2, 8.0, 2.0),
+            ("name=eA==;size=9;inline=1;width=-3;height=nan", 4, 2, 4.0, 2.0),
+        ] {
+            let mut b = Bench::new();
+            b.feed(format!("\x1b]1337;File={about}:{}\x07", BASE64.encode(&file)).as_bytes());
+            let s = b.pictures.store();
+            let p = s.placements.values().next().unwrap();
+            assert_eq!((p.cols, p.rows, p.w, p.h), (cols, rows, w, h), "{about}");
+            drop(s);
+            assert_eq!(b.cursor(), (rows as i32 - 1, cols as usize), "{about}");
+        }
+        for text in ["", ":", "inline=1", "inline=1:", "inline=1:!!", "inline=1:AAAA", "inline=0:AAAA"] {
+            assert!(Bench::new().pictures.receive_inline(text.as_bytes()).is_none());
+        }
+        let download = format!("name=eA==:{}", BASE64.encode(&file));
+        assert!(Bench::new().pictures.receive_inline(download.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn a_picture_wider_than_the_window_is_shrunk() {
+        let mut b = Bench::new();
+        let file = png(400, 40, png::ColorType::Grayscale, png::BitDepth::Eight, &[9; 16000]);
+        b.feed(format!("\x1b]1337;File=inline=1:{}\x1b\\", BASE64.encode(&file)).as_bytes());
+        assert_eq!(b.tile(0, 19), Some((0, 19)));
+        assert_eq!(b.cursor(), (1, 0));
+    }
+
+    #[test]
+    fn jpegs() {
+        let file = BASE64.decode(include_str!("../assets/test.jpg.txt").trim()).unwrap();
+        let p = decode_file(&file).unwrap();
+        assert_eq!((p.w, p.h), (16, 8));
+        let (r, g, b) = (p.data[0] >> 16 & 255, p.data[0] >> 8 & 255, p.data[0] & 255);
+        assert!(r > 180 && g < 60 && b < 60, "{r} {g} {b}");
+        // Damaged ones may be refused or look wrong, but nothing worse.
+        for n in 0..file.len() {
+            let _ = decode_file(&file[..n]);
+            for flip in [0x01, 0x80, 0xff] {
+                let mut bad = file.clone();
+                bad[n] ^= flip;
+                let _ = decode_file(&bad);
+            }
+        }
     }
 
     #[test]

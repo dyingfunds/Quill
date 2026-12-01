@@ -1,6 +1,6 @@
 //! Talks to the shell: its output goes to the terminal, or to the pictures if it is one.
 
-use crate::pictures::{Pictures, Splitter};
+use crate::pictures::{Part, Pictures, Splitter};
 use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Term;
@@ -184,13 +184,14 @@ pub fn feed<T: EventListener>(
     bytes: &[u8], splitter: &mut Splitter, parser: &mut Processor, term: &FairMutex<Term<T>>, pictures: &Pictures,
     events: &T,
 ) {
-    splitter.split(bytes, |part, command| {
-        if !command {
-            parser.advance(&mut *term.lock(), part);
-            return;
-        }
+    splitter.split(bytes, |bytes, part| {
         // Reading a big picture takes a while, so it is done before locking the terminal.
-        let Some(ready) = pictures.receive(part) else { return };
+        let ready = match part {
+            Part::Text => return parser.advance(&mut *term.lock(), bytes),
+            Part::Kitty => pictures.receive(bytes),
+            Part::Inline => pictures.receive_inline(bytes),
+        };
+        let Some(ready) = ready else { return };
         let mut term = term.lock();
         // Ends whatever the command interrupted, as its first byte would have.
         parser.advance(&mut *term, b"\x1b\\");
