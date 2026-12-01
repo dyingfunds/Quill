@@ -1,0 +1,15 @@
+# Build output. It contains paths from your computer, so never commit it.
+/target/
+
+# Editors and tools
+.claude/
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+
+# Secrets, just in case
+.env*
+*.pem
+*.key

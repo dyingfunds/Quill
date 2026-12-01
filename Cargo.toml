@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.89"
 description = "A small, fast, black and white terminal with a ninja trail"
 license = "MIT"
+repository = "https://github.com/dyingfunds/Quill"
 readme = "README.md"
 keywords = ["terminal", "terminal-emulator", "x11"]
 categories = ["command-line-utilities"]

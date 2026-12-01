@@ -35,9 +35,11 @@ nearly everything about it.
 Quill runs on Linux with X11. You need [Rust](https://rustup.rs) and fontconfig, which nearly every
 desktop already has.
 
-Download this repository, open a terminal in its folder, and run:
+Download this repository and run the installer:
 
 ```sh
+git clone https://github.com/dyingfunds/Quill.git
+cd Quill
 ./install.sh
 ```
 

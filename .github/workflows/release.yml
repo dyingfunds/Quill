@@ -1,0 +1,61 @@
+# Publishes a release whenever the version in Cargo.toml is one that has not been released yet.
+# Quill's updater gets new versions from these releases.
+name: Release
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is this version new?
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml | head -n 1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "Version $version is already released. Raise it in Cargo.toml to release again."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up
+        if: steps.version.outputs.new == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fontconfig fonts-dejavu fonts-urw-base35
+          rustup update stable
+          rustup default stable
+      - name: Test and build
+        if: steps.version.outputs.new == 'true'
+        env:
+          QUILL_REPO: ${{ github.repository }}
+        run: |
+          cargo test --locked
+          CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo build --release --locked
+      - name: Publish
+        if: steps.version.outputs.new == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir dist
+          cp target/release/quill dist/quill-x86_64-linux
+          cd dist
+          test "$(./quill-x86_64-linux --version)" = "quill $VERSION"
+          sha256sum quill-x86_64-linux > quill-x86_64-linux.sha256
+          echo "$VERSION" > VERSION
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Quill $VERSION" --generate-notes \
+            quill-x86_64-linux quill-x86_64-linux.sha256 VERSION
