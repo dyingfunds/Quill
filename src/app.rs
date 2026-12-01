@@ -11,7 +11,7 @@ use crate::pty::{Msg, PtySender};
 use crate::render::{CellSize, CursorCell, Frame, Palette, Renderer};
 use crate::settings::{self, default_value, Id, Section, Settings, Value};
 use crate::place::{self, Place, Places};
-use crate::splash::{self, Splash};
+use crate::splash::Splash;
 use crate::update::{self, Status};
 
 mod menu;
@@ -435,7 +435,10 @@ impl Quill {
         if self.stale || self.full {
             self.stale = false;
             self.pending.store(false, Ordering::Release);
-            self.cursor = self.renderer.snapshot(&self.term.lock(), &self.palette, &self.pictures);
+            if self.full {
+                self.renderer.forget();
+            }
+            self.cursor = self.renderer.snapshot(&mut self.term.lock(), &self.palette, &self.pictures);
             let border = self.settings.color(Id::Border);
             areas = self.renderer.paint(&mut self.base, &frame, &mut self.fonts, &self.palette, border, self.full);
         }
@@ -537,15 +540,17 @@ impl Quill {
         }
 
         if let Some(splash) = &mut self.splash {
-            let ui = self.ui.get_or_insert_with(UiFont::new);
-            if splash.draw(&mut canvas, &self.base, &frame, s, ui, nib, now) {
+            let changed: Vec<Rect> = areas.iter().chain(&self.over).copied().collect();
+            if let Some(r) = splash.draw(&mut canvas, &self.base, &frame, s, &mut self.ui, nib, &changed, now) {
                 wakes.push(tick);
+                self.over.push(r.intersect(frame.inside()));
             } else {
+                // What it left behind goes away with a fresh copy of everything.
                 self.splash = None;
                 self.blink_from = now;
                 wakes.push(now);
+                self.over.push(frame.inside());
             }
-            self.over.push(splash::area(&frame));
         }
 
         self.over.retain(|r| !r.empty());

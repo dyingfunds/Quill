@@ -33,14 +33,15 @@ pub fn centered(cx: f32, cy: f32, size: f32) -> Transform {
     nib_at(x, y, size)
 }
 
-pub fn draw(canvas: &mut Canvas, at: Transform, color: u32, alpha: f32) {
-    for path in paths() {
-        canvas.path(path, Fill::NonZero, at, color, Mix::Over, |_, _| alpha);
-    }
+pub fn draw(canvas: &mut Canvas, at: Transform, color: u32, alpha: f32) -> Rect {
+    paths().iter().fold(Rect::default(), |area, path| {
+        area.union(canvas.path(path, Fill::NonZero, at, color, Mix::Over, |_, _| alpha))
+    })
 }
 
 /// Draws the feather partly: first the shaft is written, then the vanes grow along it.
-pub fn draw_growing(canvas: &mut Canvas, at: Transform, color: u32, shaft: f32, vanes: f32) {
+pub fn draw_growing(canvas: &mut Canvas, at: Transform, color: u32, shaft: f32, vanes: f32) -> Rect {
+    let mut area = Rect::default();
     let [a, b, c, d] = SPINE;
     if shaft > 0.0 && shaft < 1.0 {
         let mut curve: Vec<Command> = Vec::new();
@@ -49,15 +50,15 @@ pub fn draw_growing(canvas: &mut Canvas, at: Transform, color: u32, shaft: f32, 
         let dashes = [length * shaft, length * 2.0];
         let mut stroke = Stroke::new(11.0);
         stroke.cap(Cap::Round).dash(&dashes, 0.0);
-        canvas.path(&curve, stroke, at, color, Mix::Over, |_, _| 1.0);
+        area = canvas.path(&curve, stroke, at, color, Mix::Over, |_, _| 1.0);
     } else if shaft >= 1.0 {
-        canvas.path(&paths()[2], Fill::NonZero, at, color, Mix::Over, |_, _| 1.0);
+        area = canvas.path(&paths()[2], Fill::NonZero, at, color, Mix::Over, |_, _| 1.0);
     }
     if vanes <= 0.0 {
-        return;
+        return area;
     }
     // Fade each pixel in as the growth passes it.
-    let Some(back) = at.invert() else { return };
+    let Some(back) = at.invert() else { return area };
     let (dx, dy) = (d.0 - a.0, d.1 - a.1);
     let len2 = dx * dx + dy * dy;
     let shade = |x: i32, y: i32| {
@@ -66,8 +67,9 @@ pub fn draw_growing(canvas: &mut Canvas, at: Transform, color: u32, shaft: f32, 
         1.0 - part(along, vanes * 1.25 - 0.25, vanes * 1.25)
     };
     for path in &paths()[..2] {
-        canvas.path(path, Fill::NonZero, at, color, Mix::Over, shade);
+        area = area.union(canvas.path(path, Fill::NonZero, at, color, Mix::Over, shade));
     }
+    area
 }
 
 /// White feather on a rounded black square, as RGBA.

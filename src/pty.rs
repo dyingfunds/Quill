@@ -12,10 +12,12 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How much to read before letting the window have a turn.
 const MOST: usize = 65536;
+/// How long after output to look for pictures that are gone.
+const SWEEP: Duration = Duration::from_secs(1);
 /// Which events are the shell's output and which its end. Fixed by alacritty_terminal.
 const OUTPUT: usize = 0;
 const CHILD: usize = 1;
@@ -53,6 +55,9 @@ struct Loop<T: EventListener> {
     waiting: VecDeque<Vec<u8>>,
     /// How much of the first one waiting has been written.
     written: usize,
+    sweep_at: Option<Instant>,
+    /// How long the last sweep took.
+    sweep_took: Duration,
 }
 
 /// The handle gives the pty back when the thread ends, so that it is not closed before the window is.
@@ -72,6 +77,8 @@ pub fn start<T: EventListener + Send + 'static>(
         splitter: Splitter::default(),
         waiting: VecDeque::new(),
         written: 0,
+        sweep_at: None,
+        sweep_took: Duration::ZERO,
     };
     let handle = thread::Builder::new().name("pty".into()).spawn(move || {
         if let Err(e) = io.run() {
@@ -94,7 +101,8 @@ impl<T: EventListener> Loop<T> {
         loop {
             let until = self.parser.sync_timeout().sync_timeout();
             events.clear();
-            match self.poller.wait(&mut events, until.map(|t| t.saturating_duration_since(Instant::now()))) {
+            let first = [until, self.sweep_at].into_iter().flatten().min();
+            match self.poller.wait(&mut events, first.map(|t| t.saturating_duration_since(Instant::now()))) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 other => other?,
             };
@@ -102,6 +110,9 @@ impl<T: EventListener> Loop<T> {
             if until.is_some_and(|t| t <= Instant::now()) {
                 self.parser.stop_sync(&mut *self.term.lock());
                 self.events.send_event(Event::Wakeup);
+            }
+            if self.sweep_at.is_some_and(|t| t <= Instant::now()) {
+                self.sweep();
             }
             while let Ok(msg) = self.rx.try_recv() {
                 match msg {
@@ -158,7 +169,22 @@ impl<T: EventListener> Loop<T> {
         if self.parser.sync_bytes_count() < total {
             self.events.send_event(Event::Wakeup);
         }
+        if total > 0 && self.sweep_at.is_none() && self.pictures.any() {
+            // A long history takes longer to look through, so it is done less often.
+            self.sweep_at = Some(Instant::now() + SWEEP.max(self.sweep_took * 50));
+        }
         Ok(())
+    }
+
+    fn sweep(&mut self) {
+        self.sweep_at = None;
+        let start = Instant::now();
+        let found = self.pictures.sweep(&self.term.lock());
+        self.sweep_took = start.elapsed();
+        if found {
+            crate::give_back_memory();
+            self.events.send_event(Event::Wakeup);
+        }
     }
 
     fn write(&mut self) -> io::Result<()> {
@@ -201,6 +227,7 @@ pub fn feed<T: EventListener>(
         }
         let reply = pictures.carry_out(ready, &mut term);
         drop(term);
+        pictures.shrink();
         if let Some(reply) = reply {
             events.send_event(Event::PtyWrite(reply));
         }

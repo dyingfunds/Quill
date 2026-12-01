@@ -64,6 +64,31 @@ fn arguments() -> Vec<String> {
     }
 }
 
+#[cfg(target_env = "gnu")]
+extern "C" {
+    fn mallopt(param: i32, value: i32) -> i32;
+    fn malloc_trim(pad: usize) -> i32;
+}
+
+/// Big blocks, such as pictures, go back to the system as soon as they are freed. Left to itself, glibc starts
+/// keeping them after the first.
+fn keep_memory_small() {
+    const M_TRIM_THRESHOLD: i32 = -1;
+    const M_MMAP_THRESHOLD: i32 = -3;
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        mallopt(M_MMAP_THRESHOLD, 1 << 20);
+        mallopt(M_TRIM_THRESHOLD, 4 << 20);
+    }
+}
+
+pub fn give_back_memory() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
 fn fail(message: &str) -> ! {
     eprintln!("quill: {message}");
     std::process::exit(2)
@@ -71,6 +96,7 @@ fn fail(message: &str) -> ! {
 
 fn main() {
     let command = arguments();
+    keep_memory_small();
     // Do not let programs think they are still in whatever launched us.
     for name in ["VTE_VERSION", "KONSOLE_VERSION", "KONSOLE_DBUS_SESSION", "COLORFGBG", "TERM_PROGRAM_VERSION"] {
         std::env::remove_var(name);

@@ -14,11 +14,13 @@ pub struct Splash {
     /// The picture that the Slice style cuts in half.
     cover: Vec<u32>,
     cover_for: Option<(Frame, u32)>,
+    /// The last frame hid the whole window, so only what changed since needs hiding again.
+    hidden: Option<Frame>,
 }
 
 impl Splash {
     pub fn new() -> Splash {
-        Splash { start: None, trail: Trail::default(), cover: vec![], cover_for: None }
+        Splash { start: None, trail: Trail::default(), cover: vec![], cover_for: None, hidden: None }
     }
 
     /// Progress from 0 to 1. The clock starts on the first frame that is drawn.
@@ -28,31 +30,44 @@ impl Splash {
     }
 
     /// Covers the window with the next frame, reading what is beneath from `base`.
-    /// `nib` is where the cursor will be. Returns false when the animation has ended.
+    /// `nib` is where the cursor will be, and `changed` what may differ from the last frame. Returns the area
+    /// it drew in, or nothing when the animation has ended.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
-        &mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut UiFont,
-        nib: Option<(f32, f32)>, now: Instant,
-    ) -> bool {
+        &mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut Option<UiFont>,
+        nib: Option<(f32, f32)>, changed: &[Rect], now: Instant,
+    ) -> Option<Rect> {
         let t = self.progress(s, now);
         if t >= 1.0 {
-            return false;
+            return None;
         }
-        canvas.clipped(frame.inside(), |canvas| match s.int(Id::SplashStyle) {
-            0 => self.quill(canvas, base, frame, s, ui, nib, t, now),
-            1 => self.slice(canvas, base, frame, s, ui, t),
-            _ => fade(canvas, base, frame, s, ui, t),
-        });
-        true
+        Some(canvas.clipped(frame.inside(), |canvas| match s.int(Id::SplashStyle) {
+            0 => self.quill(canvas, base, frame, s, ui, nib, changed, t, now),
+            style => {
+                self.hidden = None;
+                if style == 1 { self.slice(canvas, base, frame, s, ui, t) } else { fade(canvas, base, frame, s, ui, t) }
+                frame.inside()
+            }
+        }))
     }
 
     /// The feather is drawn, writes its name, then flies down and becomes the cursor.
     #[allow(clippy::too_many_arguments)]
     fn quill(
-        &mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut UiFont,
-        nib: Option<(f32, f32)>, t: f32, now: Instant,
-    ) {
-        reveal(canvas, base, s, smooth(part(t, 0.84, 1.0)));
+        &mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut Option<UiFont>,
+        nib: Option<(f32, f32)>, changed: &[Rect], t: f32, now: Instant,
+    ) -> Rect {
+        let seen = smooth(part(t, 0.84, 1.0));
+        let little = seen == 0.0 && self.hidden == Some(*frame) && !s.on(Id::SplashName);
+        if little {
+            for r in changed {
+                canvas.fill(*r, s.color(Id::Background));
+            }
+        } else {
+            reveal(canvas, base, s, seen);
+        }
+        self.hidden = (seen == 0.0).then_some(*frame);
+        let whole = |r: Rect| if little { r } else { frame.inside() };
         let l = Layout::new(frame, s);
         let ink = s.color(Id::Foreground);
         let fly = smooth(part(t, 0.66, 0.92));
@@ -64,8 +79,7 @@ impl Splash {
         if fly <= 0.0 {
             let shaft = smooth(part(t, 0.0, 0.26));
             let vanes = smooth(part(t, 0.16, 0.46));
-            logo::draw_growing(canvas, logo::centered(l.x, l.y, l.size), ink, shaft, vanes);
-            return;
+            return whole(logo::draw_growing(canvas, logo::centered(l.x, l.y, l.size), ink, shaft, vanes));
         }
         let from = logo::nib_when_centered(l.x, l.y, l.size);
         let to = nib.unwrap_or(from);
@@ -73,6 +87,7 @@ impl Splash {
         // A slight arc looks like a hand moving.
         let lift = (fly * std::f32::consts::PI).sin() * -l.size * 0.25;
         let (x, y) = (from.0 + (to.0 - from.0) * fly, from.1 + (to.1 - from.1) * fly + lift);
+        let mut area = Rect::default();
         if s.on(Id::Trail) {
             let mut look = Look::new(s, (5.0, 5.0));
             look.length = Duration::from_millis((s.int(Id::SplashTime) as u64 / 6).clamp(80, 400));
@@ -80,13 +95,13 @@ impl Splash {
             look.half = (3.5, 3.5);
             self.trail.push(x, y, now);
             self.trail.expire(look.length, now);
-            self.trail.draw(canvas, &look, now);
+            area = self.trail.draw(canvas, &look, now);
         }
-        logo::draw(canvas, logo::nib_at(x, y, size), ink, gone);
+        whole(area.union(logo::draw(canvas, logo::nib_at(x, y, size), ink, gone)))
     }
 
     /// A blade cuts the cover in two and the halves slide apart.
-    fn slice(&mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut UiFont, t: f32) {
+    fn slice(&mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut Option<UiFont>, t: f32) {
         let l = Layout::new(frame, s);
         let (bg, ink) = (s.color(Id::Background), s.color(Id::Foreground));
         let cut = smooth(part(t, 0.5, 0.6));
@@ -151,7 +166,7 @@ impl Splash {
     }
 }
 
-fn fade(canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut UiFont, t: f32) {
+fn fade(canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut Option<UiFont>, t: f32) {
     reveal(canvas, base, s, smooth(part(t, 0.72, 1.0)));
     let l = Layout::new(frame, s);
     let ink = s.color(Id::Foreground);
@@ -195,7 +210,9 @@ impl Layout {
 }
 
 /// Writes the name letter by letter. `alpha(i, n)` is how visible letter i of n is.
-fn name(canvas: &mut Canvas, l: &Layout, ui: &mut UiFont, ink: u32, alpha: impl Fn(f32, f32) -> f32) {
+fn name(canvas: &mut Canvas, l: &Layout, ui: &mut Option<UiFont>, ink: u32, alpha: impl Fn(f32, f32) -> f32) {
+    // Finding the font takes a moment, so it is left until it is needed.
+    let ui = ui.get_or_insert_with(UiFont::new);
     let letters = ["q", "u", "i", "l", "l"];
     let gap = (l.text_px * 0.42) as i32;
     let widths = letters.map(|c| ui.width(c, l.text_px, false));
@@ -209,11 +226,6 @@ fn name(canvas: &mut Canvas, l: &Layout, ui: &mut UiFont, ink: u32, alpha: impl 
     }
 }
 
-/// Everything the animation may cover.
-pub fn area(frame: &Frame) -> Rect {
-    frame.inside()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,7 +233,7 @@ mod tests {
 
     #[test]
     fn every_style_at_every_size_ends_on_time_and_respects_the_border() {
-        let mut ui = UiFont::new();
+        let mut ui = None;
         for style in 0..3 {
             for (w, h) in [(400, 240), (120, 40), (30, 300), (3, 3)] {
                 let mut s = Settings::default();
@@ -236,7 +248,7 @@ mod tests {
                 for ms in (0..1500).step_by(50) {
                     let mut buf = vec![0xabcdef; w * h];
                     let now = start + Duration::from_millis(ms);
-                    assert!(splash.draw(&mut Canvas::new(&mut buf, w, h), &base, &frame, &s, &mut ui, Some((12.0, 30.0)), now));
+                    assert!(splash.draw(&mut Canvas::new(&mut buf, w, h), &base, &frame, &s, &mut ui, Some((12.0, 30.0)), &[], now).is_some());
                     let inside = frame.inside();
                     for (i, p) in buf.iter().enumerate() {
                         let within = inside.contains((i % w) as i32, (i / w) as i32);
@@ -245,8 +257,48 @@ mod tests {
                     }
                 }
                 let mut buf = vec![0; w * h];
-                assert!(!splash.draw(&mut Canvas::new(&mut buf, w, h), &base, &frame, &s, &mut ui, None, start + Duration::from_millis(1500)));
+                assert!(splash.draw(&mut Canvas::new(&mut buf, w, h), &base, &frame, &s, &mut ui, None, &[], start + Duration::from_millis(1500)).is_none());
             }
         }
+    }
+
+    #[test]
+    fn drawing_only_what_changed_looks_the_same() {
+        let mut ui = None;
+        let s = Settings::default();
+        let frame = Frame { w: 400, h: 240, border: 2, padding: 10 };
+        let base = vec![0x123456; 400 * 240];
+        let (mut kept, mut partial, start) = (vec![0xabcdef; 400 * 240], Splash::new(), Instant::now());
+        let mut drawn: Option<Rect> = None;
+        let mut small = 0;
+        for ms in (0..1000).step_by(20) {
+            let now = start + Duration::from_millis(ms);
+            let mut fresh = vec![0xabcdef; 400 * 240];
+            // As the app does: put back what was drawn over, then draw again.
+            let mut changed = vec![drawn.unwrap_or(frame.inside()), Rect::new(30, 30, 50, 9)];
+            for r in &changed {
+                Canvas::new(&mut kept, 400, 240).fill(*r, 0x123456);
+            }
+            changed.push(Rect::new(0, 0, 5, 5));
+            // One that never had a frame before has to cover everything, but needs the same trail.
+            partial.hidden = None;
+            let trail = std::mem::take(&mut partial.trail);
+            let copy = || { let mut t = Trail::default(); for (x, y, at) in trail.positions() { t.push(x, y, at); } t };
+            let mut whole = Splash { start: Some(start), trail: copy(), ..Splash::new() };
+            partial.trail = copy();
+            partial.start = Some(start);
+            partial.hidden = drawn.map(|_| frame);
+            whole.draw(&mut Canvas::new(&mut fresh, 400, 240), &base, &frame, &s, &mut ui, Some((12.0, 30.0)), &[], now);
+            drawn = partial.draw(&mut Canvas::new(&mut kept, 400, 240), &base, &frame, &s, &mut ui, Some((12.0, 30.0)), &changed, now);
+            small += drawn.is_some_and(|r| r.w < 300) as i32;
+            let inside = frame.inside();
+            for y in inside.y..inside.bottom() {
+                for x in inside.x..inside.right() {
+                    let i = (y * 400 + x) as usize;
+                    assert_eq!(kept[i], fresh[i], "{ms} ms at {x},{y}");
+                }
+            }
+        }
+        assert!(small > 20 && ui.is_none());
     }
 }

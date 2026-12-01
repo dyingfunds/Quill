@@ -63,6 +63,11 @@ impl Look {
 const SPARK_LIFE: f32 = 0.35;
 
 impl Trail {
+    #[cfg(test)]
+    pub fn positions(&self) -> Vec<(f32, f32, Instant)> {
+        self.samples.iter().map(|s| (s.x, s.y, s.at)).collect()
+    }
+
     pub fn clear(&mut self) {
         self.samples.clear();
         self.sparks.clear();
@@ -141,7 +146,7 @@ impl Trail {
         if points.len() >= 2 {
             area = area.union(match look.style {
                 2 => ghosts(canvas, &points, look),
-                _ => ribbon(canvas, &points, look),
+                _ => ribbon(canvas, &thin(points), look),
             });
         }
         area.intersect(canvas.clip)
@@ -194,6 +199,19 @@ struct Point {
     alpha: f32,
 }
 
+/// Drops points closer together than can be seen. A cursor coming to rest leaves dozens of them.
+fn thin(points: Vec<Point>) -> Vec<Point> {
+    let Some(last) = points.last().copied() else { return points };
+    let mut out: Vec<Point> = Vec::with_capacity(points.len());
+    for p in &points[..points.len() - 1] {
+        if out.last().is_none_or(|o| (p.x - o.x).hypot(p.y - o.y) >= 2.5) {
+            out.push(*p);
+        }
+    }
+    out.push(last);
+    out
+}
+
 /// The area of one piece of ribbon, with `reach` pixels around it.
 fn around(a: &Point, b: &Point, reach: f32) -> Rect {
     let (x0, y0) = (a.x.min(b.x) - reach, a.y.min(b.y) - reach);
@@ -225,6 +243,7 @@ fn ribbon(canvas: &mut Canvas, points: &[Point], look: &Look) -> Rect {
     for (a, b) in pieces() {
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let len2 = (dx * dx + dy * dy).max(1e-6);
+        let far = reach(a, b) * reach(a, b);
         let r = around(a, b, reach(a, b)).intersect(area);
         for y in r.y..r.bottom() {
             for x in r.x..r.right() {
@@ -232,7 +251,13 @@ fn ribbon(canvas: &mut Canvas, points: &[Point], look: &Look) -> Rect {
                 let t = ((px * dx + py * dy) / len2).clamp(0.0, 1.0);
                 let alpha = a.alpha + (b.alpha - a.alpha) * t;
                 let i = (y - area.y) as usize * w + (x - area.x) as usize;
-                let d = (px - dx * t).hypot(py - dy * t);
+                let (ex, ey) = (px - dx * t, py - dy * t);
+                let d2 = ex * ex + ey * ey;
+                // Past the glow, and well past the shape, there is nothing to light.
+                if d2 > far {
+                    continue;
+                }
+                let d = d2.sqrt();
                 if d <= nearest[i] {
                     (nearest[i], light[i]) = (d, alpha);
                 }

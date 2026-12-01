@@ -14,7 +14,7 @@ use alacritty_terminal::vte::ansi::{Color, Handler, Rgb};
 use base64::alphabet::STANDARD;
 use base64::engine::{general_purpose::GeneralPurpose, general_purpose::GeneralPurposeConfig, DecodePaddingMode};
 use base64::Engine;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -25,7 +25,7 @@ pub const PLACEHOLDER: char = '\u{10eeee}';
 const MAX_SIDE: u32 = 10_000;
 const MAX_PIXELS: usize = 25_000_000;
 /// All pictures together, in pixels of four bytes each.
-const QUOTA: usize = 40_000_000;
+const QUOTA: usize = 16_000_000;
 const MAX_DATA: usize = MAX_PIXELS * 4 + 1024;
 const MAX_IMAGES: usize = 1024;
 const MAX_PLACEMENTS: usize = 4096;
@@ -188,7 +188,7 @@ impl Splitter {
 /// Text is not cut at other escapes, since that makes printing a lot of it noticeably slower.
 fn text_end(bytes: &[u8], from: usize) -> usize {
     let mut i = from;
-    while let Some(n) = bytes[i..].iter().position(|b| *b == 0x1b) {
+    while let Some(n) = memchr::memchr(0x1b, &bytes[i..]) {
         match bytes.get(i + n + 1) {
             None | Some(b'_' | b']') => return i + n,
             Some(0x1b) => i += n + 1,
@@ -392,6 +392,7 @@ struct Image {
 }
 
 /// One showing of a picture. Sizes are in cells, so that a new font size scales it.
+#[derive(Clone)]
 pub struct Placement {
     image: u64,
     id: u32,
@@ -425,6 +426,10 @@ pub struct Store {
     next_image: u64,
     placements: HashMap<u32, Arc<Placement>>,
     last_key: u32,
+    /// Goes up whenever what is on screen may look different.
+    pub version: u64,
+    /// Placed by the last command, and maybe kept bigger than it needs to be.
+    fresh: Option<u32>,
     cell: CellSize,
 }
 
@@ -603,6 +608,7 @@ impl Store {
         let part = [px, py, pw, ph];
         let place = Placement { image, id, z: keys.z, text, left, cols, rows, x, y, w, h, part, pixels };
         self.placements.insert(key, Arc::new(place));
+        self.fresh = Some(key);
         if !text {
             show(term, key, cols, rows, keys.get(b'C') == 1);
         }
@@ -615,12 +621,16 @@ impl Store {
         let Some(t) = marked(&term.grid()[at]).filter(|t| (t.row, t.col) == (0, 0)) else { return };
         let Some(p) = self.get(t.key).filter(|p| p.cols <= cols && p.rows <= rows) else { return };
         let image = p.image;
-        if self.images.get(&image).is_some_and(|i| i.id == 0 && i.number == 0) {
+        if self.nameless(image) {
             self.placements.remove(&t.key);
             if self.unused(image) {
                 self.images.remove(&image);
             }
         }
+    }
+
+    fn nameless(&self, image: u64) -> bool {
+        self.images.get(&image).is_some_and(|i| i.id == 0 && i.number == 0)
     }
 
     fn delete<T: EventListener>(&mut self, keys: &Keys, term: &Term<T>) {
@@ -674,8 +684,7 @@ impl Store {
             }
         }
         for image in images {
-            let nameless = self.images.get(&image).is_some_and(|i| i.id == 0 && i.number == 0);
-            if (what.is_ascii_uppercase() || nameless) && self.unused(image) {
+            if (what.is_ascii_uppercase() || self.nameless(image)) && self.unused(image) {
                 self.images.remove(&image);
             }
         }
@@ -772,10 +781,14 @@ impl Pictures {
     pub fn carry_out<T: EventListener>(&self, ready: Ready, term: &mut Term<T>) -> Option<String> {
         let Ready { mut keys, pixels, inline } = ready;
         let mut store = self.store();
+        store.version += 1;
         let action = keys.letter(b'a', b't');
         let result = match (action, pixels) {
             (_, Err(e)) => Err(e),
             (b'q', _) => Ok(()),
+            (b't' | b'T', Ok(Some(pixels))) if pixels.data.len() > QUOTA && (keys.get(b'i'), keys.get(b'I')) != (0, 0) => {
+                Err("EFBIG:too large to keep")
+            }
             (b't' | b'T', Ok(Some(pixels))) => {
                 let (mut id, number) = (keys.get(b'i'), keys.get(b'I'));
                 if id == 0 && number != 0 {
@@ -813,9 +826,83 @@ impl Pictures {
         Some(format!("\x1b_G{};{}\x1b\\", names.join(","), result.err().unwrap_or("OK")))
     }
 
+    /// Whether there is anything a sweep could free.
+    pub fn any(&self) -> bool {
+        !self.store().placements.is_empty()
+    }
+
+    /// Forgets what is no longer on screen or in the history. Returns whether anything was.
+    pub fn sweep<T>(&self, term: &Term<T>) -> bool {
+        // The main screen cannot be seen from the alternate one, and may still hold pictures.
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        let mut store = self.store();
+        let shown = || store.placements.iter().filter(|(_, p)| !p.text);
+        let mut missing: HashSet<u32> = shown().map(|(k, _)| *k).collect();
+        let first = shown().map(|(_, p)| p.left).min().unwrap_or(0);
+        let last = shown().map(|(_, p)| p.left + p.cols as usize).max().unwrap_or(0).min(term.columns());
+        // Pictures are usually near the bottom, so most sweeps end early.
+        for line in (term.topmost_line().0..term.screen_lines() as i32).rev() {
+            if missing.is_empty() {
+                return false;
+            }
+            let row = &term.grid()[Line(line)];
+            for col in first..last {
+                if row[Column(col)].c == MARK {
+                    if let Some(t) = marked(&row[Column(col)]) {
+                        missing.remove(&t.key);
+                    }
+                }
+            }
+        }
+        store.version += 1;
+        for key in &missing {
+            if let Some(p) = store.placements.remove(key) {
+                // Programs may show named pictures again, so those stay until there is no room.
+                if store.nameless(p.image) && store.unused(p.image) {
+                    store.images.remove(&p.image);
+                }
+            }
+        }
+        !missing.is_empty()
+    }
+
+    /// A nameless picture can only ever be shown once, so there is no need for much more detail than that
+    /// takes. Twice the size leaves room for a bigger font. Slow, so the terminal should not be locked.
+    pub fn shrink(&self) {
+        let mut store = self.store();
+        let Some(key) = store.fresh.take() else { return };
+        let Some(p) = store.get(key).filter(|p| store.nameless(p.image)).cloned() else { return };
+        let (_, _, w, h) = p.area(store.cell);
+        drop(store);
+        let (w, h) = (w * 2, h * 2);
+        let [_, _, pw, ph] = p.part;
+        if w > pw || h > ph || w * h * 4 > p.pixels.data.len() * 3 {
+            return;
+        }
+        let plain = |c: u32| {
+            let a = c >> 24;
+            let f = |s: u32| ((c >> s & 255) * 255).checked_div(a).unwrap_or(0).min(255) << s;
+            a << 24 | f(16) | f(8) | f(0)
+        };
+        let data = (0..w * h).map(|i| plain(p.sample(i % w, i / w, w, h))).collect();
+        let pixels = Arc::new(Pixels { w, h, data });
+        let small = Placement { part: [0, 0, w, h], pixels: pixels.clone(), ..Placement::clone(&p) };
+        let mut store = self.store();
+        if store.get(key).is_some_and(|now| Arc::ptr_eq(now, &p)) {
+            store.version += 1;
+            store.placements.insert(key, Arc::new(small));
+            if let Some(image) = store.images.get_mut(&p.image) {
+                image.pixels = pixels;
+            }
+        }
+    }
+
     /// Resizes the terminal. Pictures are cut off at its edge instead of wrapping, and grow back with it.
     pub fn resize<T: EventListener, D: Dimensions>(&self, term: &mut Term<T>, size: D) {
-        let store = self.store();
+        let mut store = self.store();
+        store.version += 1;
         let (old, new) = (term.columns(), size.columns());
         // The alternate screen never wraps.
         let care = !store.placements.is_empty() && old != new && !term.mode().contains(TermMode::ALT_SCREEN);
@@ -1314,6 +1401,54 @@ mod tests {
         }
         assert!(b.count().1 <= MAX_PLACEMENTS);
         assert_eq!(b.tile(0, 0), Some((0, 0)), "the newest is kept");
+    }
+
+    #[test]
+    fn pictures_that_are_gone_are_freed() {
+        let sweep = |b: &Bench| b.pictures.sweep(&b.term.lock());
+        let mut b = Bench::new();
+        b.show("", 20, 40);
+        assert!(!sweep(&b));
+        b.feed(b"\r\n\n\n\n\n\n\n\n");
+        assert!(!sweep(&b), "still in the history");
+        b.feed(b"\x1b[?1049h\x1b[2J");
+        assert!(!sweep(&b), "still on the main screen");
+        assert_eq!(b.count(), (1, 1));
+        b.feed(b"\x1b[?1049l\x1b[2J\x1b[3J");
+        assert!(sweep(&b));
+        assert_eq!(b.count(), (0, 0));
+        b.show("i=4", 20, 20);
+        b.show("U=1,i=5", 20, 20);
+        b.feed(b"\x1b[H\x1b[0J");
+        assert!(sweep(&b));
+        assert_eq!(b.count(), (2, 1), "named pictures and ones placed as text are kept");
+        // One that is only partly covered stays.
+        let mut b = Bench::new();
+        b.show("", 30, 60);
+        b.feed(b"\x1b[Hxxx\x1b[2;1Hxxx\x1b[3;2Hxx");
+        assert!(!sweep(&b));
+        b.feed(b"\x1b[3;1Hx");
+        assert!(sweep(&b));
+    }
+
+    #[test]
+    fn nameless_pictures_are_kept_no_bigger_than_needed() {
+        let size = |b: &Bench| b.pictures.store().images.values().next().unwrap().pixels.data.len();
+        let mut b = Bench::new();
+        let half = BASE64.encode([255, 0, 0, 128].repeat(400 * 400));
+        b.feed(format!("\x1b_Ga=T,f=32,s=400,v=400,c=4,r=2;{half}\x1b\\").as_bytes());
+        assert_eq!(size(&b), 80 * 80, "twice what is shown");
+        let s = b.pictures.store();
+        let p = s.placements.values().next().unwrap();
+        assert!(Arc::ptr_eq(&p.pixels, &s.images.values().next().unwrap().pixels));
+        assert_eq!((p.pixels.data[0], p.sample(5, 5, 40, 40)), (0x80ff0000, 0x80800000));
+        drop(s);
+        let mut b = Bench::new();
+        b.feed(format!("\x1b_Ga=T,f=32,s=400,v=400,c=4,r=2,i=3;{half}\x1b\\").as_bytes());
+        assert_eq!(size(&b), 400 * 400, "a named one may be shown again at another size");
+        let mut b = Bench::new();
+        b.feed(format!("\x1b_Ga=T,f=32,s=40,v=40;{}\x1b\\", BASE64.encode([9; 6400])).as_bytes());
+        assert_eq!(size(&b), 1600);
     }
 
     #[test]

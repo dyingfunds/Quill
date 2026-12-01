@@ -2,6 +2,16 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.6] - 2026-12-01
+
+### Changed
+
+- Pictures use far less memory. They are freed once they are no longer on screen or in the history, pictures
+  that can only be shown once are kept at no more than twice their shown size, and the limit for all of them
+  together is 64 MB instead of 160 MB.
+- Less work for the processor: scrolling moves what is already drawn, small changes only look at the lines
+  that changed, and the trail and the opening animation take about half as much.
+
 ## [0.2.5] - 2026-12-01
 
 ### Added
@@ -46,6 +56,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.6]: https://github.com/dyingfunds/Quill/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/dyingfunds/Quill/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/dyingfunds/Quill/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/dyingfunds/Quill/compare/v0.2.2...v0.2.3

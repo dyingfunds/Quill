@@ -7,15 +7,15 @@ use crate::settings::{Id, Settings};
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell as AlacrittyCell, Flags};
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::{Term, TermMode};
+use alacritty_terminal::term::{Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Scaled pictures kept ready to draw, in pixels. Anything over this is scaled again when drawn.
-const KEEP_SCALED: usize = 16_000_000;
+const KEEP_SCALED: usize = 8_000_000;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Cell {
@@ -26,7 +26,15 @@ struct Cell {
     bg: u32,
     line: u32,
     flags: Flags,
-    tile: Option<Tile>,
+    /// The picture here, or zeros: its key, then row << 12 | column. Packed, since there are many cells.
+    tile: [u32; 2],
+}
+
+impl Cell {
+    fn tile(&self) -> Option<Tile> {
+        let [key, at] = self.tile;
+        (key != 0).then_some(Tile { key, row: at >> 12, col: at & 0xfff })
+    }
 }
 
 /// How big one cell is, in pixels.
@@ -152,8 +160,14 @@ pub struct CursorCell {
 pub struct Renderer {
     cols: usize,
     rows: usize,
+    /// What the screen holds, and what has been painted.
     now: Vec<Cell>,
     shown: Vec<Cell>,
+    /// Rows read since they were last painted.
+    fresh: Vec<bool>,
+    /// What else the cells depend on. When any of it changes, all of them are read again.
+    seen: Option<Seen>,
+    blank: Option<Cell>,
     /// The pictures on screen.
     placements: HashMap<u32, Arc<Placement>>,
     scaled: HashMap<u32, Scaled>,
@@ -161,32 +175,89 @@ pub struct Renderer {
     scaled_for: (CellSize, u32),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Seen {
+    offset: usize,
+    history: usize,
+    alternate: bool,
+    pictures: u64,
+}
+
 impl Renderer {
-    /// Copy what is on screen. Runs with the terminal locked, so it only copies.
-    pub fn snapshot<T: EventListener>(&mut self, term: &Term<T>, palette: &Palette, pictures: &Pictures) -> Option<CursorCell> {
+    /// Everything is to be read again, because the colors may have changed.
+    pub fn forget(&mut self) {
+        self.seen = None;
+    }
+
+    /// Copy what changed on screen. Runs with the terminal locked, so it only copies.
+    pub fn snapshot<T: EventListener>(&mut self, term: &mut Term<T>, palette: &Palette, pictures: &Pictures) -> Option<CursorCell> {
         let (cols, rows) = (term.columns(), term.screen_lines());
         if (cols, rows) != (self.cols, self.rows) {
             (self.cols, self.rows) = (cols, rows);
             self.shown.clear();
+            self.now.clear();
+            self.seen = None;
         }
-        self.now.clear();
-        self.now.reserve(cols * rows);
+        let store = pictures.store();
+        let seen = Seen {
+            offset: term.grid().display_offset(),
+            history: term.history_size(),
+            alternate: term.mode().contains(TermMode::ALT_SCREEN),
+            pictures: store.version,
+        };
+        // The terminal does not count selecting as a change.
+        let selecting = term.selection.is_some();
+        let keep = self.seen == Some(seen) && !selecting;
+        self.fresh.resize(rows, true);
+        let mut wanted = vec![!keep; rows];
+        match term.damage() {
+            TermDamage::Full => wanted.fill(true),
+            TermDamage::Partial(lines) => lines.for_each(|l| wanted[l.line.min(rows - 1)] = true),
+        }
+        term.reset_damage();
+        // Once the selection is gone, everything is read once more.
+        self.seen = (!selecting).then_some(seen);
+        let all = wanted.iter().all(|w| *w);
         let content = term.renderable_content();
         let colors = content.colors;
         let offset = content.display_offset as i32;
         let grid = term.grid();
-        let store = pictures.store();
         let mut reader = Reader::default();
-        self.placements.clear();
-        for row in 0..rows {
+        if all {
+            self.placements.clear();
+        }
+        let plain = AlacrittyCell::default();
+        let (ink, paper) = (palette.resolve(plain.fg, false, colors), palette.resolve(plain.bg, false, colors));
+        let blank = Cell { c: ' ', marks: ['\0'; 2], fg: ink, bg: paper, line: ink, flags: Flags::empty(), tile: [0; 2] };
+        self.blank = Some(blank);
+        self.now.resize(cols * rows, blank);
+        // Neighbours mostly share their colors, so the last answer is usually the next one too.
+        let mut last = (plain.fg, plain.bg, Flags::empty());
+        let mut answer = (ink, paper);
+        let mut reading = false;
+        for row in (0..rows).filter(|r| wanted[*r]) {
+            self.fresh[row] = true;
+            let out = &mut self.now[row * cols..(row + 1) * cols];
             let line = Line(row as i32 - offset);
             let src = &grid[line];
             reader.new_row();
             for col in 0..cols {
                 let cell = &src[Column(col)];
                 let flags = cell.flags;
-                let mut fg = palette.resolve(cell.fg, flags.contains(Flags::BOLD), colors);
-                let mut bg = palette.resolve(cell.bg, false, colors);
+                let empty = cell.c == ' ' && flags.is_empty() && cell.extra.is_none() && content.selection.is_none();
+                if empty && cell.bg == plain.bg && cell.fg == plain.fg {
+                    out[col] = blank;
+                    if std::mem::take(&mut reading) {
+                        reader.new_row();
+                    }
+                    continue;
+                }
+                if last != (cell.fg, cell.bg, flags) {
+                    last = (cell.fg, cell.bg, flags);
+                    let bold = flags.contains(Flags::BOLD);
+                    answer = (palette.resolve(cell.fg, bold, colors), palette.resolve(cell.bg, false, colors));
+                }
+                let (mut fg, mut bg) = answer;
                 if flags.contains(Flags::DIM) && !matches!(cell.fg, Color::Named(NamedColor::DimForeground)) {
                     fg = dim(fg);
                 }
@@ -213,9 +284,14 @@ impl Renderer {
                 let hidden = Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
                 let tile = match cell.c {
                     pictures::MARK => store.cell_tile(cell, col),
-                    pictures::PLACEHOLDER => reader.read(cell, &store),
+                    pictures::PLACEHOLDER => {
+                        reading = true;
+                        reader.read(cell, &store)
+                    }
                     _ => {
-                        reader.new_row();
+                        if std::mem::take(&mut reading) {
+                            reader.new_row();
+                        }
                         None
                     }
                 };
@@ -227,11 +303,11 @@ impl Renderer {
                 }
                 if picture {
                     // What the cell says is for finding the picture. None of it is to be drawn.
-                    self.now.push(Cell { c: ' ', marks: ['\0'; 2], fg: 0, bg, line: 0, flags: Flags::empty(), tile });
+                    out[col] = Cell { c: ' ', marks: ['\0'; 2], fg: 0, bg, line: 0, flags: Flags::empty(), tile: tile.map_or([0; 2], |t| [t.key, t.row << 12 | t.col]) };
                     continue;
                 }
                 let c = if flags.intersects(hidden) { ' ' } else { cell.c };
-                self.now.push(Cell { c, marks, fg, bg, line: underline, flags, tile: None });
+                out[col] = Cell { c, marks, fg, bg, line: underline, flags, tile: [0; 2] };
             }
         }
         let cursor = content.cursor;
@@ -255,6 +331,9 @@ impl Renderer {
         let full = full || self.shown.len() != self.now.len();
         let (w, h, left) = (frame.w, frame.h, frame.origin());
         let background = palette.get(NamedColor::Background as usize);
+        if let Some(blank) = self.blank {
+            self.shown.resize(self.now.len(), blank);
+        }
         let mut areas: Vec<Rect> = Vec::new();
         if full {
             let mut canvas = crate::canvas::Canvas::new(buf, w, h);
@@ -269,10 +348,14 @@ impl Renderer {
         }
         // Pictures that went away are not worth keeping ready.
         self.scaled.retain(|key, _| self.placements.contains_key(key));
+        if !full {
+            areas.extend(self.shift(buf, frame, cell));
+        }
         let mut pen = Pen { w, left, background, border: frame.border, palette, fonts };
         for row in 0..self.rows {
             let range = row * self.cols..(row + 1) * self.cols;
-            if !full && self.now[range.clone()] == self.shown[range.clone()] {
+            if !full && (!self.fresh[row] || self.now[range.clone()] == self.shown[range.clone()]) {
+                self.fresh[row] = false;
                 continue;
             }
             let ch = pen.fonts.cell_h;
@@ -281,22 +364,86 @@ impl Renderer {
                 continue; // The window shrank and the grid has not caught up yet.
             }
             let buf = &mut buf[y * w..(y + ch) * w];
+            self.fresh[row] = false;
+            self.shown[range.clone()].copy_from_slice(&self.now[range.clone()]);
             pen.row(&self.now[range.clone()], buf);
             for (col, cell) in self.now[range].iter().enumerate() {
-                if let Some(t) = cell.tile {
+                if let Some(t) = cell.tile() {
                     let Some(p) = self.placements.get(&t.key) else { continue };
                     pen.tile(buf, col, t, p, &mut self.scaled);
                 }
             }
             if !full {
                 match areas.last_mut() {
-                    Some(r) if r.bottom() == y as i32 => r.h += ch as i32,
+                    Some(r) if r.w == w as i32 && r.bottom() == y as i32 => r.h += ch as i32,
                     _ => areas.push(Rect::new(0, y as i32, w as i32, ch as i32)),
                 }
             }
         }
-        std::mem::swap(&mut self.now, &mut self.shown);
         areas
+    }
+}
+
+impl Renderer {
+    /// When the screen has scrolled, moves the pixels that only changed place instead of drawing them again.
+    /// Returns the area that moved.
+    fn shift(&mut self, buf: &mut [u32], frame: &Frame, cell: CellSize) -> Option<Rect> {
+        let (cols, rows, top) = (self.cols, self.rows, frame.origin());
+        if top + rows * cell.h + frame.border > frame.h || top + cols * cell.w + frame.border > frame.w {
+            return None;
+        }
+        let row = |cells: &[Cell], r: usize| -> usize { (r * cols).min(cells.len()) };
+        let now = |r: usize| &self.now[row(&self.now, r)..row(&self.now, r + 1)];
+        let shown = |r: usize| &self.shown[row(&self.shown, r)..row(&self.shown, r + 1)];
+        if self.fresh.iter().filter(|f| **f).count() < 4 {
+            return None;
+        }
+        let differs: Vec<bool> = (0..rows).map(|r| self.fresh[r] && now(r) != shown(r)).collect();
+        let changed = differs.iter().filter(|d| **d).count();
+        if changed < 4 {
+            return None;
+        }
+        // Look for where a few lines went, and take the move that explains the most of the screen.
+        let telling = |r: &usize| differs[*r] && now(*r).iter().any(|c| c.c != ' ');
+        let anchors: Vec<usize> = (0..rows).filter(telling).step_by((changed / 3).max(1)).take(4).collect();
+        let mut best = (0, 0i32);
+        let mut tried = vec![];
+        for a in anchors {
+            for from in (0..rows).filter(|from| now(a) == shown(*from)) {
+                let by = from as i32 - a as i32;
+                if tried.contains(&by) || tried.len() >= 8 {
+                    continue;
+                }
+                tried.push(by);
+                let range = (-by).max(0)..rows as i32 - by.max(0);
+                let gained = range
+                    .filter(|r| now(*r as usize) == shown((r + by) as usize) && differs[*r as usize])
+                    .count();
+                best = best.max((gained, by));
+            }
+        }
+        let (gained, by) = best;
+        if gained < 4 || gained * 2 < changed {
+            return None;
+        }
+        let (first, last) = ((-by).max(0) as usize, (rows as i32 - by.max(0)) as usize);
+        let from = (first as i32 + by) as usize..(last as i32 + by) as usize;
+        // Lines are mostly empty on the right, and nothing is no different for being moved.
+        let blank = self.blank?;
+        let used = |cells: &[Cell]| {
+            cells.chunks(cols).map(|r| r.iter().rposition(|c| *c != blank).map_or(0, |n| n + 1)).max().unwrap_or(0)
+        };
+        let used = used(&self.shown[from.start * cols..from.end * cols]).max(used(&self.shown[first * cols..last * cols]));
+        // Letters can lean out of their cells, and into the padding.
+        let x = if used + 3 >= cols { frame.w - frame.border } else { top + (used + 3) * cell.w };
+        let (y0, y1) = (top + first * cell.h, top + last * cell.h);
+        let mut line = |y: usize| {
+            let source = (y as i32 + by * cell.h as i32) as usize * frame.w;
+            buf.copy_within(source + frame.border..source + x, y * frame.w + frame.border);
+        };
+        if by > 0 { (y0..y1).for_each(&mut line) } else { (y0..y1).rev().for_each(&mut line) }
+        self.shown.copy_within(from.start * cols..from.end * cols, first * cols);
+        Some(Rect::new(frame.border as i32, y0 as i32, (x - frame.border) as i32, (y1 - y0) as i32))
     }
 }
 
@@ -358,8 +505,10 @@ impl Pen<'_> {
     fn tile(&mut self, buf: &mut [u32], col: usize, t: Tile, p: &Placement, scaled: &mut HashMap<u32, Scaled>) {
         let cell = CellSize { w: self.fonts.cell_w, h: self.fonts.cell_h };
         let (x, y, w, h) = p.area(cell);
-        let kept: usize = scaled.values().map(|s| s.data.len()).sum();
-        if !scaled.contains_key(&t.key) && w.saturating_mul(h) <= KEEP_SCALED.saturating_sub(kept) {
+        let room = |scaled: &HashMap<u32, Scaled>| {
+            KEEP_SCALED.saturating_sub(scaled.values().map(|s| s.data.len()).sum::<usize>())
+        };
+        if !scaled.contains_key(&t.key) && w.saturating_mul(h) <= room(scaled) {
             let mut s = p.scale(cell);
             s.data.iter_mut().for_each(|c| *c = *c & 0xff000000 | self.palette.fade(*c & 0xffffff));
             scaled.insert(t.key, s);
@@ -400,18 +549,22 @@ impl Pen<'_> {
         let x1 = (g.width as i32).min(hi - gx).max(0) as usize;
         for y in y0..y1 {
             let at = (gy + y as i32) as usize * w;
-            for col in x0..x1 {
-                let p = &mut buf[at + (gx + col as i32) as usize];
-                let i = y * g.width + col;
-                if g.color {
-                    let s = &g.data[i * 4..i * 4 + 4];
+            if x0 >= x1 {
+                continue;
+            }
+            let start = at + (gx + x0 as i32) as usize;
+            let (under, i) = (&mut buf[start..start + x1 - x0], y * g.width);
+            if g.color {
+                for (p, s) in under.iter_mut().zip(g.data[(i + x0) * 4..(i + x1) * 4].chunks_exact(4)) {
                     let rgb = (s[0] as u32) << 16 | (s[1] as u32) << 8 | s[2] as u32;
                     *p = blend(*p, rgb, s[3] as u32);
-                } else {
-                    match g.data[i] {
+                }
+            } else {
+                for (p, a) in under.iter_mut().zip(&g.data[i + x0..i + x1]) {
+                    match a {
                         0 => {}
                         255 => *p = fg,
-                        a => *p = blend(*p, fg, a as u32),
+                        a => *p = blend(*p, fg, *a as u32),
                     }
                 }
             }
@@ -453,6 +606,9 @@ mod tests {
     use super::*;
     use crate::settings::Value;
     use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::grid::Scroll;
+    use alacritty_terminal::index::Side;
+    use alacritty_terminal::selection::{Selection, SelectionType};
     use alacritty_terminal::sync::FairMutex;
     use alacritty_terminal::term::{test::TermSize, Config};
     use alacritty_terminal::vte::ansi::Processor;
@@ -481,7 +637,7 @@ mod tests {
         }
         fn feed(&mut self, text: &str) -> (Option<CursorCell>, Vec<Rect>) {
             crate::pty::feed(text.as_bytes(), &mut self.splitter, &mut self.parser, &self.term, &self.pictures, &VoidListener);
-            let cursor = self.renderer.snapshot(&self.term.lock(), &self.palette, &self.pictures);
+            let cursor = self.renderer.snapshot(&mut self.term.lock(), &self.palette, &self.pictures);
             let areas = self.renderer.paint(&mut self.buf, &self.frame, &mut self.fonts, &self.palette, 0xff00ff, false);
             (cursor, areas)
         }
@@ -513,9 +669,124 @@ mod tests {
             s.feed(text);
         }
         let partial = s.buf.clone();
-        s.renderer.snapshot(&s.term.lock(), &s.palette, &s.pictures);
+        s.renderer.snapshot(&mut s.term.lock(), &s.palette, &s.pictures);
         s.renderer.paint(&mut s.buf, &s.frame, &mut s.fonts, &s.palette, 0xff00ff, true);
         assert!(partial == s.buf);
+    }
+
+    #[test]
+    fn scrolling_matches_full_painting() {
+        let mut s = Screen::new(&Settings::default());
+        s.feed("one\r\n\x1b[31mtwo\x1b[0m\r\n\x1b[44mthree\x1b[0m\r\nfour\r\nfive");
+        let p = picture(&s, "", 2, 2);
+        let mut moved = 0;
+        for text in ["\r\nsix", "\r\n\r\nseven", &p, "\r\n8\r\n9", "\x1b[H\x1bM", "\x1b[2;4r\x1b[4;1H\nin\x1b[r", "\x1b[2J", "\x1b[Ha\r\na\r\na\r\na\r\nb\n"] {
+            s.feed(text);
+            for scroll in [1, 2, -1, 0] {
+                s.term.lock().scroll_display(if scroll == 0 { Scroll::Bottom } else { Scroll::Delta(scroll) });
+                let before = s.renderer.shown.clone();
+                s.feed("");
+                moved += (before != s.renderer.shown) as i32;
+                let partial = s.buf.clone();
+                s.renderer.snapshot(&mut s.term.lock(), &s.palette, &s.pictures);
+                s.renderer.paint(&mut s.buf, &s.frame, &mut s.fonts, &s.palette, 0xff00ff, true);
+                assert!(partial == s.buf, "{text:?} {scroll}");
+            }
+        }
+        assert!(moved > 8);
+    }
+
+    #[test]
+    fn scrolling_only_draws_what_is_new() {
+        let mut s = Screen::new(&Settings::default());
+        s.feed("one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        // Paint over a line that will only move. If it moves along, it was not drawn again.
+        let (o, ch, w) = (s.frame.origin(), s.fonts.cell_h, s.frame.w);
+        s.buf[(o + 2 * ch) * w + o] = 0x123456;
+        let areas = s.feed("\r\nsix").1;
+        assert_eq!(s.buf[(o + ch) * w + o], 0x123456);
+        assert!(areas.iter().any(|r| r.contains(o as i32, (o + ch) as i32)), "what moved is still shown");
+        assert!(areas.iter().any(|r| r.contains(o as i32, (o + 4 * ch) as i32)));
+    }
+
+    /// Whatever a program does, painting only what changed must look like painting everything.
+    #[test]
+    fn partial_painting_is_right_whatever_happens() {
+        let mut seed = 7u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut s = Screen::new(&Settings::default());
+        let red = picture(&s, "", 3, 2);
+        let blue = picture(&s, "i=3,C=1", 1, 3);
+        for step in 0..3000 {
+            let mut text = String::new();
+            for _ in 0..=next(4) {
+                let (a, b) = (next(7), next(24));
+                text += &match next(34) {
+                    0 => format!("\x1b[{a};{b}H"),
+                    1 => format!("\x1b[{a}J"),
+                    2 => format!("\x1b[{a}K"),
+                    3 => format!("\x1b[{a}L"),
+                    4 => format!("\x1b[{a}M"),
+                    5 => format!("\x1b[{b}@"),
+                    6 => format!("\x1b[{b}P"),
+                    7 => format!("\x1b[{b}X"),
+                    8 => format!("\x1b[{a}S"),
+                    9 => format!("\x1b[{a}T"),
+                    10 => format!("\x1b[{};{}r", a.min(3), 3 + a.min(2)),
+                    11 => "\x1b[r".into(),
+                    12 => "\x1bM".into(),
+                    13 => "\x1b[?1049h".into(),
+                    14 => "\x1b[?1049l".into(),
+                    15 => "日本".into(),
+                    16 => "e\u{301}".into(),
+                    17 => format!("\x1b[{}m", [0, 1, 4, 7, 31, 44, 9][a as usize]),
+                    18 => "\x1b[3J".into(),
+                    19 => "\x1b#8".into(),
+                    20 => ["\x1b[4h", "\x1b[4l"][(a % 2) as usize].into(),
+                    21 => "\t\t".into(),
+                    22 => "\x1b7\x1b[H".into(),
+                    23 => "\x1b8".into(),
+                    24 if a == 0 => red.clone(),
+                    25 if a == 0 => blue.clone(),
+                    26 if a == 0 => "\x1b_Ga=d\x1b\\".into(),
+                    27 if a == 0 => format!("\x1b]4;1;rgb:{b:02x}/00/00\x07"),
+                    28 if a == 0 => "\x1bc".into(),
+                    29 => "\x1b[?2026h".into(),
+                    30 => "\x1b[?2026l".into(),
+                    31 | 32 => "\r\n".into(),
+                    _ => "abcdefghijklmnopqrstuvwxyz"[..b as usize].into(),
+                };
+            }
+            match next(12) {
+                0 => s.term.lock().scroll_display(Scroll::Delta(next(7) as i32 - 3)),
+                1 => {
+                    let mut sel = Selection::new(SelectionType::Simple, Point::new(Line(next(5) as i32), Column(2)), Side::Left);
+                    sel.update(Point::new(Line(next(5) as i32), Column(9)), Side::Right);
+                    s.term.lock().selection = Some(sel);
+                }
+                2 => s.term.lock().selection = None,
+                3 => drop(s.pictures.sweep(&s.term.lock())),
+                4 => {
+                    let cols = 10 + next(11) as usize;
+                    s.pictures.resize(&mut *s.term.lock(), TermSize::new(cols, 5));
+                    s.renderer.forget();
+                    s.renderer.shown.clear();
+                }
+                _ => {}
+            }
+            s.feed(&text);
+            let mut whole = Renderer::default();
+            let mut buf = vec![0; s.buf.len()];
+            whole.snapshot(&mut s.term.lock(), &s.palette, &s.pictures);
+            assert!(whole.now == s.renderer.now, "read wrong at step {step}: {text:?}");
+            whole.paint(&mut buf, &s.frame, &mut s.fonts, &s.palette, 0xff00ff, true);
+            assert!(buf == s.buf, "painted wrong at step {step}: {text:?}");
+        }
     }
 
     #[test]
@@ -579,12 +850,17 @@ mod tests {
         assert!(s.cell(4, 0).iter().all(|p| *p != 0xff0000));
         assert!(s.feed("").1.is_empty(), "a picture at rest is not painted again");
         let partial = s.buf.clone();
-        s.renderer.snapshot(&s.term.lock(), &s.palette, &s.pictures);
+        s.renderer.snapshot(&mut s.term.lock(), &s.palette, &s.pictures);
         s.renderer.paint(&mut s.buf, &s.frame, &mut s.fonts, &s.palette, 0xff00ff, true);
         assert!(partial == s.buf);
         s.feed("\x1b_Ga=d\x1b\\");
         assert!(s.cell(2, 0).iter().all(|p| *p != 0xff0000));
         assert!(s.renderer.scaled.is_empty());
+        s.feed(&p);
+        s.feed("\x1b[2J\x1b[3J");
+        assert!(s.pictures.sweep(&s.term.lock()));
+        s.feed("");
+        assert!(s.renderer.placements.is_empty(), "freed here too");
     }
 
     #[test]
