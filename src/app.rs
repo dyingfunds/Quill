@@ -159,6 +159,7 @@ pub struct Quill {
     surface: Option<Surface>,
     /// The terminal alone. Everything that moves is drawn over a copy of this.
     base: Vec<u32>,
+    base_size: (usize, usize),
     /// What was drawn over the base last frame, and has to be put back.
     over: Vec<Rect>,
     /// The terminal's contents may have changed.
@@ -237,6 +238,7 @@ impl Quill {
             window: None,
             surface: None,
             base: vec![],
+            base_size: (0, 0),
             over: vec![],
             stale: true,
             dirty: false,
@@ -439,7 +441,8 @@ impl Quill {
         let now = Instant::now();
         self.dirty = false;
         self.wake = None;
-        if self.base.len() != frame.w * frame.h {
+        if self.base_size != (frame.w, frame.h) {
+            self.base_size = (frame.w, frame.h);
             self.base.clear();
             self.base.resize(frame.w * frame.h, 0);
             self.full = true;
@@ -472,10 +475,7 @@ impl Quill {
         for r in &mut areas {
             // The window may have shrunk since the last frame.
             *r = r.intersect(whole);
-            for y in r.y as usize..r.bottom() as usize {
-                let row = y * frame.w + r.x as usize..y * frame.w + r.right() as usize;
-                buf[row.clone()].copy_from_slice(&self.base[row]);
-            }
+            put_back(&mut buf, &self.base, frame.w, *r);
         }
 
         // Then everything that moves goes on top.
@@ -1195,6 +1195,18 @@ pub fn screens(el: &ActiveEventLoop) -> Vec<Rect> {
         .collect()
 }
 
+/// Copies an area of one picture to another of the same size. Nothing, if it is empty: that can be off the
+/// end, such as what was drawn at the right edge of a window that has since shrunk.
+fn put_back(to: &mut [u32], from: &[u32], w: usize, r: Rect) {
+    if r.empty() {
+        return;
+    }
+    for y in r.y as usize..r.bottom() as usize {
+        let row = y * w + r.x as usize..y * w + r.right() as usize;
+        to[row.clone()].copy_from_slice(&from[row]);
+    }
+}
+
 /// Joins overlapping areas, so that nothing is sent to the screen twice.
 fn merge(areas: impl Iterator<Item = Rect>) -> Vec<Rect> {
     let mut out: Vec<Rect> = vec![];
@@ -1457,6 +1469,30 @@ mod tests {
         assert_eq!(s.px(Id::BorderWidth), 0, "and none stays none");
         let grip = |scale| edge_at(PhysicalPosition::new(8.0, 300.0), PhysicalSize::new(800, 600), scale);
         assert_eq!((grip(1.0), grip(2.0)), (None, Some(ResizeDirection::West)));
+    }
+
+    #[test]
+    fn nothing_drawn_before_a_resize_can_reach_outside_after_it() {
+        let sizes = [(1, 1), (2, 3), (3, 2), (40, 30), (30, 40), (41, 30), (40, 31), (39, 29), (1, 60), (60, 1)];
+        for (w, h) in sizes {
+            let mut drawn = vec![Rect::new(0, 0, w, h), Rect::new(w - 1, h - 1, 1, 1), Rect::new(w, 0, 5, h), Rect::new(0, h, w, 5)];
+            for border in [1, 3, 12] {
+                let mut buf = vec![0; (w * h) as usize];
+                drawn.extend(stretch::inset(&mut Canvas::new(&mut buf, w as usize, h as usize), w, h, border, 1, 2));
+            }
+            for (nw, nh) in sizes {
+                let from = vec![7; (nw * nh) as usize];
+                let mut to = vec![0; from.len()];
+                let whole = Rect::new(0, 0, nw, nh);
+                for r in &drawn {
+                    put_back(&mut to, &from, nw as usize, r.intersect(whole));
+                }
+                for (i, p) in to.iter().enumerate() {
+                    let (x, y) = (i as i32 % nw, i as i32 / nw);
+                    assert_eq!(*p == 7, drawn.iter().any(|r| r.contains(x, y)), "{w}x{h} to {nw}x{nh} at {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]

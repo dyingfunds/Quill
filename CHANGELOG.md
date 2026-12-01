@@ -2,6 +2,12 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.13] - 2026-12-01
+
+### Fixed
+
+- Resizing a window quickly could crash Quill.
+
 ## [0.2.12] - 2026-12-01
 
 ### Fixed
@@ -121,6 +127,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.13]: https://github.com/dyingfunds/Quill/compare/v0.2.12...v0.2.13
 [0.2.12]: https://github.com/dyingfunds/Quill/compare/v0.2.11...v0.2.12
 [0.2.11]: https://github.com/dyingfunds/Quill/compare/v0.2.10...v0.2.11
 [0.2.10]: https://github.com/dyingfunds/Quill/compare/v0.2.9...v0.2.10
