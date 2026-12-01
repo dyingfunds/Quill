@@ -2,6 +2,13 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.12] - 2026-12-01
+
+### Fixed
+
+- On KDE with X11, dragging a window bigger could still show a white block along the edge. KDE was repeating the
+  border over the new area, so the border now moves in by one pixel while a window is being resized.
+
 ## [0.2.11] - 2026-12-01
 
 ### Fixed
@@ -114,6 +121,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.12]: https://github.com/dyingfunds/Quill/compare/v0.2.11...v0.2.12
 [0.2.11]: https://github.com/dyingfunds/Quill/compare/v0.2.10...v0.2.11
 [0.2.10]: https://github.com/dyingfunds/Quill/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/dyingfunds/Quill/compare/v0.2.8...v0.2.9

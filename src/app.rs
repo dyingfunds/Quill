@@ -13,6 +13,7 @@ use crate::settings::{self, default_value, Id, Section, Settings, Value};
 use crate::place::{self, Place, Places};
 use crate::screen::{Buffer, Surface};
 use crate::splash::Splash;
+use crate::stretch::{self, Stretch};
 use crate::update::{self, Status};
 
 mod menu;
@@ -168,6 +169,7 @@ pub struct Quill {
     full: bool,
     /// What the X server fills new areas of the window with.
     backdrop: Option<u32>,
+    stretch: Stretch,
     last_frame: Instant,
     /// When to draw next even if nothing happens, for animations.
     wake: Option<Instant>,
@@ -240,6 +242,7 @@ impl Quill {
             dirty: false,
             full: true,
             backdrop: None,
+            stretch: Stretch::default(),
             last_frame: now - Duration::from_millis(100),
             wake: None,
             cursor: None,
@@ -558,6 +561,12 @@ impl Quill {
             self.motion.trail.clear();
         }
 
+        let border = s.px(Id::BorderWidth);
+        if border > 0 && self.stretch.active() {
+            let around = s.color(Id::Background);
+            self.over.extend(stretch::inset(&mut canvas, frame.w as i32, frame.h as i32, border, s.color(Id::Border), around));
+        }
+
         if let Some(at) = self.bell {
             let left = 1.0 - ease_out(now.saturating_duration_since(at).as_secs_f32() / BELL.as_secs_f32());
             if left > 0.0 {
@@ -863,6 +872,11 @@ impl Quill {
         if code == 0 {
             let window = self.window.clone().unwrap();
             if let Some(edge) = self.edge() {
+                if !on_wayland(&window) {
+                    // Drawn now, since the desktop may use this picture from the first moment.
+                    self.stretch.start(Instant::now());
+                    self.draw();
+                }
                 let _ = window.drag_resize_window(edge);
                 return;
             }
@@ -991,6 +1005,9 @@ impl Quill {
     }
 
     fn on_move(&mut self, position: PhysicalPosition<f64>) {
+        if self.stretch.pointer(Instant::now()) {
+            self.dirty = true;
+        }
         self.mouse = position;
         self.hovering = true;
         let cell = self.cell_at();
@@ -1313,6 +1330,9 @@ impl ApplicationHandler<AppEvent> for Quill {
             WindowEvent::Moved(_) => self.places_at = Some(Instant::now() + SETTLED),
             WindowEvent::Resized(_) => {
                 self.places_at = Some(Instant::now() + SETTLED);
+                if self.opened.elapsed() > SETTLED && matches!(self.surface, Some(Surface::X11(_))) {
+                    self.stretch.resized(Instant::now());
+                }
                 self.resize()
             }
             // Quill draws from its own loop, so this is always the server asking for a repaint.
@@ -1358,6 +1378,9 @@ impl ApplicationHandler<AppEvent> for Quill {
         if self.drag_at.is_some_and(|t| t <= now) {
             self.scroll_selection(now);
         }
+        if self.stretch.tick(now) {
+            self.dirty = true;
+        }
         if self.wake.is_some_and(|t| t <= now) {
             self.dirty = true;
         }
@@ -1367,7 +1390,7 @@ impl ApplicationHandler<AppEvent> for Quill {
         }
         let wake = if self.dirty { Some(next) } else { self.wake };
         let menu = self.draw_menu(now);
-        match [wake, menu, self.save_at, self.places_at, self.drag_at].into_iter().flatten().min() {
+        match [wake, menu, self.save_at, self.places_at, self.drag_at, self.stretch.wake()].into_iter().flatten().min() {
             Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
             None => el.set_control_flow(ControlFlow::Wait),
         }

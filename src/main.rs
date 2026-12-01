@@ -15,6 +15,7 @@ mod screen;
 mod settings;
 mod shell;
 mod splash;
+mod stretch;
 mod update;
 mod wayland;
 

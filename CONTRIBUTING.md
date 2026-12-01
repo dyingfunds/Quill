@@ -20,6 +20,7 @@ so they need fontconfig and a monospace font but no display.
 | `src/app.rs` | Window, keyboard, mouse, and putting frames together |
 | `src/render.rs` | Paints the terminal's text, only where it changed |
 | `src/screen.rs`, `src/wayland.rs` | Getting pixels to the window, on X11 and Wayland |
+| `src/stretch.rs` | Keeping the border off the edge during a resize |
 | `src/clip.rs` | The clipboard |
 | `src/link.rs` | Finding and opening links |
 | `src/cursor.rs` | The gliding cursor and the ninja trail |

@@ -14,6 +14,7 @@ pub struct Menu {
     pub wake: Option<Instant>,
     last_frame: Instant,
     opened: Instant,
+    stretch: Stretch,
 }
 
 impl Menu {
@@ -88,6 +89,7 @@ impl Quill {
             wake: None,
             last_frame: now - Duration::from_millis(100),
             opened: now,
+            stretch: Stretch::default(),
         });
     }
 
@@ -144,6 +146,9 @@ impl Quill {
         match event {
             WindowEvent::CloseRequested => self.close_menu(),
             WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                if matches!(event, WindowEvent::Resized(_)) && matches!(m.surface, Surface::X11(_)) {
+                    m.stretch.resized(Instant::now());
+                }
                 m.dirty = true;
                 self.places_at = Some(Instant::now() + SETTLED);
             }
@@ -158,6 +163,7 @@ impl Quill {
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => self.menu_key(&event),
             WindowEvent::CursorMoved { position, .. } => {
                 m.mouse = position;
+                m.dirty |= m.stretch.pointer(Instant::now());
                 if self.panel.dragging() {
                     let actions = self.panel.drag(&mut self.settings, position.x as i32, position.y as i32);
                     return self.act(actions);
@@ -185,6 +191,12 @@ impl Quill {
                 if state == ElementState::Released {
                     self.panel.release();
                 } else if let Some(edge) = self.menu_edge() {
+                    if let Some(m) = self.menu.as_mut().filter(|m| matches!(m.surface, Surface::X11(_))) {
+                        m.stretch.start(Instant::now());
+                        // Drawn now, whatever the frame rate.
+                        (m.dirty, m.last_frame) = (true, Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or(m.opened));
+                        self.draw_menu(Instant::now());
+                    }
                     let _ = window.drag_resize_window(edge);
                 } else {
                     self.menu_input(|p, c, s| p.press(c, s, x, y));
@@ -249,11 +261,14 @@ impl Quill {
     pub(super) fn draw_menu(&mut self, now: Instant) -> Option<Instant> {
         let tick = Duration::from_micros(1_000_000 / self.settings.fps() as u64);
         let m = self.menu.as_mut()?;
+        if m.stretch.tick(now) {
+            m.dirty = true;
+        }
         if m.wake.is_some_and(|t| t <= now) {
             m.dirty = true;
         }
         if !m.dirty {
-            return m.wake;
+            return m.wake.into_iter().chain(m.stretch.wake()).min();
         }
         if now < m.last_frame + tick {
             return Some(m.last_frame + tick);
@@ -267,6 +282,10 @@ impl Quill {
         let again = self.panel.animating();
         let m = self.menu.as_mut()?;
         let (w, h) = (NonZeroU32::new(frame.w as u32)?, NonZeroU32::new(frame.h as u32)?);
+        if m.stretch.active() {
+            let (w, h) = (frame.w as i32, frame.h as i32);
+            stretch::inset(&mut Canvas::new(&mut pixels, frame.w, frame.h), w, h, frame.border as i32, 0x4a4a4a, panel::PAPER);
+        }
         let mut retry = false;
         if let Some(mut buf) = m.surface.buffer(w, h) {
             buf.copy_from_slice(&pixels);
@@ -275,7 +294,7 @@ impl Quill {
             retry = buf.present(&[whole]).is_err() && wayland;
         }
         m.wake = (again || retry).then(|| now + tick);
-        m.wake
+        m.wake.into_iter().chain(m.stretch.wake()).min()
     }
 
     /// Looks for an update in the background. `quiet` keeps failures to itself.
