@@ -2,6 +2,14 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.9] - 2026-12-01
+
+### Added
+
+- Wayland support. Quill uses it by itself on Wayland desktops, and everything works as it does on X11:
+  the clipboard, middle-click paste, opacity, the title bar, full screen and the settings window. Screens with
+  scaling get sharp text. Wayland does not let programs place their windows, so only the size is remembered.
+
 ## [0.2.8] - 2026-12-01
 
 ### Added
@@ -92,6 +100,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.9]: https://github.com/dyingfunds/Quill/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/dyingfunds/Quill/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/dyingfunds/Quill/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/dyingfunds/Quill/compare/v0.2.5...v0.2.6

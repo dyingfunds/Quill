@@ -32,7 +32,7 @@ nearly everything about it.
 
 ## Installing
 
-Quill runs on Linux with X11. You need [Rust](https://rustup.rs) and fontconfig, which nearly every
+Quill runs on Linux with Wayland or X11. You need [Rust](https://rustup.rs) and fontconfig, which nearly every
 desktop already has.
 
 Download this repository and run the installer:
@@ -65,7 +65,8 @@ Settings live in `~/.config/quill/config.toml`, which you can also edit by hand.
 
 ## Good to know
 
-- Wayland is not supported directly. It may work through XWayland, though windows may not reopen in the same place.
+- Wayland does not let programs choose where their windows go, so there Quill remembers its size but not its
+  place. To use X11 on a Wayland desktop instead, run `env -u WAYLAND_DISPLAY quill`.
 - Input methods (for typing Chinese, Japanese or Korean) are not supported yet. Displaying them is.
 - The prompt is only hidden in fish and bash. Other shells keep theirs.
 - Quill collects nothing about you. It goes online for one thing: once a day it asks GitHub for the

@@ -184,7 +184,7 @@ struct Layout {
 impl Layout {
     fn new(frame: &Frame, s: &Settings) -> Layout {
         let small = frame.w.min(frame.h) as f32;
-        let size = (small * 0.3).clamp(40.0, 260.0) * s.frac(Id::SplashSize);
+        let size = (small * 0.3).clamp(40.0 * s.scale, 260.0 * s.scale) * s.frac(Id::SplashSize);
         let size = size.min(small * 0.7).max(8.0);
         Layout { x: frame.w as f32 / 2.0, y: frame.h as f32 / 2.0, size }
     }

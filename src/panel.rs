@@ -917,7 +917,7 @@ impl Panel {
             ctx.ui.draw(p.c, &c, x + i as i32 * cw + (cw - w) / 2, y + ch * 3 / 4, px, false, color, 255);
         }
         let shape = [Shape::Beam, Shape::Block, Shape::Underline][s.int(Id::CursorShape) as usize];
-        let size = s.int(Id::CursorSize);
+        let size = s.px(Id::CursorSize);
         let half = cursor::half(shape, ctx.cell, size);
         self.demo.go((x + typed as i32 * cw) as f32, y as f32, half, true, s, ctx.now);
         self.demo.step(half, s, ctx.now);
@@ -1416,7 +1416,7 @@ impl Panel {
 /// The chosen menu size, or whatever fits, so that the menu can always be used to undo it.
 fn scale_for(s: &Settings, frame: &Frame) -> f32 {
     let inside = frame.inside();
-    s.frac(Id::MenuScale).min(inside.w as f32 / 300.0).min(inside.h as f32 / 230.0).max(0.4)
+    (s.frac(Id::MenuScale) * s.scale).min(inside.w as f32 / 300.0).min(inside.h as f32 / 230.0).max(0.4)
 }
 
 fn changed(ids: Vec<Id>) -> Vec<Action> {

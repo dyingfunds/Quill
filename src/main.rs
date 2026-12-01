@@ -2,6 +2,7 @@
 
 mod app;
 mod canvas;
+mod clip;
 mod cursor;
 mod font;
 mod input;
@@ -10,10 +11,12 @@ mod logo;
 mod panel;
 mod place;
 mod render;
+mod screen;
 mod settings;
 mod shell;
 mod splash;
 mod update;
+mod wayland;
 
 use alacritty_terminal::event_loop::{EventLoop as PtyLoop, Msg};
 use alacritty_terminal::sync::FairMutex;
@@ -25,6 +28,8 @@ use settings::{Id, Settings};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use winit::event_loop::EventLoop;
+use winit::platform::wayland::EventLoopExtWayland;
+use winit::platform::x11::EventLoopBuilderExtX11;
 
 const HELP: &str = "\
 Quill, a small black terminal.
@@ -75,7 +80,11 @@ fn main() {
     let config = settings::config_path();
     let settings = Settings::load(&config);
 
-    let event_loop = match EventLoop::<AppEvent>::with_user_event().build() {
+    let mut builder = EventLoop::<AppEvent>::with_user_event();
+    if wayland::is_stale() {
+        builder.with_x11();
+    }
+    let event_loop = match builder.build() {
         Ok(event_loop) => event_loop,
         Err(e) => fail(&format!("could not connect to the display: {e}")),
     };
@@ -91,6 +100,15 @@ fn main() {
     let frame = app::frame(w, h, &settings);
     let size = app::grid_size(&frame, &fonts);
     let mut term = Term::new(app::term_config(&settings), &size, proxy.clone());
+
+    // Says which click started Quill, for the desktop to give it focus. Not for the shell.
+    let token = match event_loop.is_wayland() {
+        true => std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty()),
+        false => None,
+    };
+    if event_loop.is_wayland() {
+        std::env::remove_var("XDG_ACTIVATION_TOKEN");
+    }
 
     // The shell starts before the window exists, so both load at the same time.
     let (options, problem) = shell::options(&settings, &command);
@@ -112,6 +130,7 @@ fn main() {
     let _io = pty_loop.spawn();
 
     let mut quill = Quill::new(settings, config, term, sender.clone(), proxy, fonts, size, places);
+    quill.token = token;
     let result = event_loop.run_app(&mut quill);
     // Leaving closes the pty, which is what tells the shell that the window has gone.
     let _ = sender.send(Msg::Shutdown);

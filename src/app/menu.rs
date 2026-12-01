@@ -19,16 +19,24 @@ pub struct Menu {
 impl Menu {
     fn frame(&self) -> Frame {
         let size = self.window.inner_size();
-        Frame { w: size.width as usize, h: size.height as usize, border: 1, padding: 0 }
+        Frame { w: size.width as usize, h: size.height as usize, border: (scale_of(&self.window).round() as usize).max(1), padding: 0 }
     }
 }
 
 impl Quill {
     pub(super) fn open_menu(&mut self, el: &ActiveEventLoop) {
+        let mut again = false;
         if let Some(menu) = &self.menu {
-            menu.window.set_minimized(false);
-            menu.window.focus_window();
-            return;
+            if !el.is_wayland() {
+                menu.window.set_minimized(false);
+                menu.window.focus_window();
+                return;
+            }
+            // Wayland windows cannot raise themselves, but new ones open in front.
+            self.remember_menu();
+            again = true;
+            self.panel.release();
+            self.menu = None;
         }
         let name = self.settings.text(Id::Font);
         self.panel.set_missing_font((!font::installed(name)).then(|| name.to_string()));
@@ -40,24 +48,24 @@ impl Quill {
         let screens = screens(el);
         let remembered = self.places.settings.filter(|_| self.settings.on(Id::Remember));
         let rect = match (remembered, self.window.as_ref().and_then(|w| rect_of(w))) {
+            (Some(p), _) if el.is_wayland() => Some(p.rect),
             (Some(p), _) => Some(place::fit(p.rect, &screens)),
             (None, Some(main)) => Some(place::beside(main, size, &screens)),
             (None, None) => None,
         };
-        let mut attrs = Window::default_attributes()
+        let mut attrs = themed(el, Window::default_attributes())
             .with_title(TITLE)
             .with_name("quill", "quill-settings")
             .with_window_icon(Icon::from_rgba(logo::icon(64), 64, 64).ok())
             .with_decorations(false)
-            .with_min_inner_size(PhysicalSize::new(340, 280))
-            .with_inner_size(PhysicalSize::new(size.0 as u32, size.1 as u32));
+            .with_min_inner_size(size_of(el, 340, 280))
+            .with_inner_size(size_of(el, size.0 as u32, size.1 as u32));
         if let Some(r) = rect {
-            attrs = attrs.with_position(PhysicalPosition::new(r.x, r.y)).with_inner_size(PhysicalSize::new(r.w as u32, r.h as u32));
+            attrs = attrs.with_position(PhysicalPosition::new(r.x, r.y)).with_inner_size(size_of(el, r.w as u32, r.h as u32));
         }
         let made = el.create_window(attrs).map_err(|e| e.to_string()).and_then(|window| {
             let window = Rc::new(window);
-            let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
-            let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
+            let surface = Surface::new(&window)?;
             Ok((window, surface))
         });
         let (window, surface) = match made {
@@ -66,7 +74,9 @@ impl Quill {
         };
         let now = Instant::now();
         self.selecting = false;
-        self.panel.open();
+        if !again {
+            self.panel.open();
+        }
         self.menu = Some(Menu {
             window,
             surface,
@@ -98,7 +108,8 @@ impl Quill {
     /// Calls into the menu with everything it needs.
     pub(super) fn menu<T>(&mut self, f: impl FnOnce(&mut Panel, &mut panel::Ctx, &mut Settings) -> T) -> Option<T> {
         let frame = self.menu.as_ref()?.frame();
-        let shown = self.settings.clone();
+        let mut shown = self.settings.clone();
+        shown.scale = self.menu.as_ref().map_or(1.0, |m| scale_of(&m.window));
         let cell = self.cell_size();
         let ui = self.ui.get_or_insert_with(UiFont::new);
         let repo = update::repository();
@@ -124,7 +135,7 @@ impl Quill {
             return None;
         }
         let size = m.window.inner_size();
-        edge_at(m.mouse, size)
+        edge_at(m.mouse, size, scale_of(&m.window))
     }
 
     pub(super) fn menu_event(&mut self, event: WindowEvent) {
@@ -255,13 +266,14 @@ impl Quill {
         let again = self.panel.animating();
         let m = self.menu.as_mut()?;
         let (w, h) = (NonZeroU32::new(frame.w as u32)?, NonZeroU32::new(frame.h as u32)?);
-        if m.surface.resize(w, h).is_ok() {
-            if let Ok(mut buf) = m.surface.buffer_mut() {
-                buf.copy_from_slice(&pixels);
-                let _ = buf.present();
-            }
+        let mut retry = false;
+        if let Some(mut buf) = m.surface.buffer(w, h) {
+            buf.copy_from_slice(&pixels);
+            let wayland = matches!(buf, Buffer::Wayland(_));
+            let whole = Rect::new(0, 0, frame.w as i32, frame.h as i32);
+            retry = buf.present(&[whole]).is_err() && wayland;
         }
-        m.wake = again.then(|| now + tick);
+        m.wake = (again || retry).then(|| now + tick);
         m.wake
     }
 

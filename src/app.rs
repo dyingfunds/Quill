@@ -1,6 +1,7 @@
 //! The window: input goes in, frames come out.
 
 use crate::canvas::{Canvas, Rect};
+use crate::clip::Clip;
 use crate::cursor::{self, Look, Motion, Shape};
 use crate::font::{self, Fonts, UiFont};
 use crate::input;
@@ -10,6 +11,7 @@ use crate::panel::{self, Action, Button, Panel};
 use crate::render::{CursorCell, Frame, Palette, Renderer};
 use crate::settings::{self, default_value, Id, Section, Settings, Value};
 use crate::place::{self, Place, Places};
+use crate::screen::{Buffer, Surface};
 use crate::splash::Splash;
 use crate::update::{self, Status};
 
@@ -24,7 +26,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Rgb};
-use arboard::{Clipboard, GetExtLinux, LinuxClipboardKind, SetExtLinux};
+use arboard::LinuxClipboardKind;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -32,14 +34,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size as WindowSizeOf};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+use winit::platform::wayland::ActiveEventLoopExtWayland;
 use winit::platform::x11::WindowAttributesExtX11;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Window, WindowId};
+use winit::window::{ActivationToken, CursorIcon, Fullscreen, Icon, ResizeDirection, Theme, Window, WindowAttributes, WindowId};
 
 pub const TITLE: &str = "Quill";
 /// How big the first window is, when there is nothing to remember.
@@ -102,8 +106,8 @@ pub fn frame(w: u32, h: u32, s: &Settings) -> Frame {
     Frame {
         w: w as usize,
         h: h as usize,
-        border: s.int(Id::BorderWidth) as usize,
-        padding: s.int(Id::Padding) as usize,
+        border: s.px(Id::BorderWidth) as usize,
+        padding: s.px(Id::Padding) as usize,
     }
 }
 
@@ -134,8 +138,6 @@ pub fn term_config(s: &Settings) -> Config {
         ..Config::default()
     }
 }
-
-type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
 pub struct Quill {
     term: Arc<FairMutex<Term<Proxy>>>,
@@ -183,7 +185,9 @@ pub struct Quill {
     opened: Instant,
     bell: Option<Instant>,
 
-    clipboard: Option<Clipboard>,
+    /// What the desktop gave us to be focused with, on Wayland.
+    pub token: Option<String>,
+    clipboard: Option<Clip>,
     focused: bool,
     mods: ModifiersState,
     mouse: PhysicalPosition<f64>,
@@ -242,6 +246,7 @@ impl Quill {
             splash: settings.on(Id::Splash).then(Splash::new),
             panel: Panel::new(),
             bell: None,
+            token: None,
             clipboard: None,
             focused: true,
             mods: ModifiersState::empty(),
@@ -369,8 +374,14 @@ impl Quill {
     }
 
     /// winit has no call for this, so ask the compositor directly.
-    fn apply_opacity(&self) {
+    fn apply_opacity(&mut self) {
         let Some(window) = &self.window else { return };
+        if let Some(Surface::Wayland(surface)) = &mut self.surface {
+            let alpha = (self.settings.int(Id::Opacity) * 255 + 50) / 100;
+            surface.set_alpha(alpha as u32);
+            window.set_transparent(alpha < 255);
+            return;
+        }
         let Ok(handle) = window.window_handle() else { return };
         let id = match handle.as_raw() {
             RawWindowHandle::Xlib(h) => h.window as u32,
@@ -441,10 +452,7 @@ impl Quill {
         }
 
         let Some(surface) = &mut self.surface else { return };
-        if surface.resize(w, h).is_err() {
-            return;
-        }
-        let Ok(mut buf) = surface.buffer_mut() else { return };
+        let Some(mut buf) = surface.buffer(w, h) else { return };
         let whole = Rect::new(0, 0, width as i32, height as i32);
         if self.full || buf.age() == 0 {
             areas = vec![whole];
@@ -482,11 +490,12 @@ impl Quill {
             if link.hidden {
                 let ui = self.ui.get_or_insert_with(UiFont::new);
                 let inside = frame.inside();
-                let text = ui.fit(&link.url, 12.0, false, inside.w - 16);
-                let bar = Rect::new(inside.x, inside.bottom() - 22, ui.width(&text, 12.0, false) + 16, 22).intersect(inside);
+                let (pad, high, px) = (s.scaled(8), s.scaled(22), 12.0 * s.scale);
+                let text = ui.fit(&link.url, px, false, inside.w - 2 * pad);
+                let bar = Rect::new(inside.x, inside.bottom() - high, ui.width(&text, px, false) + 2 * pad, high).intersect(inside);
                 canvas.clipped(inside, |c| {
                     c.fill(bar, ink);
-                    ui.draw(c, &text, bar.x + 8, bar.bottom() - 7, 12.0, false, s.color(Id::Background), 255);
+                    ui.draw(c, &text, bar.x + pad, bar.bottom() - s.scaled(7), px, false, s.color(Id::Background), 255);
                 });
                 self.over.push(bar);
             }
@@ -502,7 +511,7 @@ impl Quill {
                 _ => Shape::Beam,
             };
             let cell = (cell.0 * (1 + c.wide as usize), cell.1);
-            let size = s.int(Id::CursorSize);
+            let size = s.px(Id::CursorSize);
             let half = cursor::half(shape, cell, size);
             let typing = self.last_key.is_some_and(|t| now.saturating_duration_since(t) < TYPING);
             let animate = self.splash.is_none() && (typing || s.int(Id::TrailWhen) == 1);
@@ -546,7 +555,7 @@ impl Quill {
             if left > 0.0 {
                 let ink = s.color(Id::Foreground);
                 let all = Rect::new(0, 0, frame.w as i32, frame.h as i32);
-                for i in 0..4 {
+                for i in 0..s.scaled(4) {
                     canvas.outline(all.inset(i), 0, ink, (left * 255.0) as u32);
                 }
                 self.over.push(all);
@@ -571,21 +580,18 @@ impl Quill {
         }
 
         self.over.retain(|r| !r.empty());
-        let rects: Vec<_> = merge(areas.iter().chain(&self.over).map(|r| r.intersect(whole)))
-            .into_iter()
-            .filter_map(|r| {
-                Some(softbuffer::Rect {
-                    x: r.x as u32,
-                    y: r.y as u32,
-                    width: NonZeroU32::new(r.w as u32)?,
-                    height: NonZeroU32::new(r.h as u32)?,
-                })
-            })
-            .collect();
+        let rects = merge(areas.iter().chain(&self.over).map(|r| r.intersect(whole)));
         if !rects.is_empty() {
-            match buf.present_with_damage(&rects) {
+            let wayland = matches!(buf, Buffer::Wayland(_));
+            match buf.present(&rects) {
                 Ok(()) => self.full = false,
-                Err(_) => self.full = true,
+                Err(_) => {
+                    self.full = true;
+                    // The desktop is not done with the frames before this one. Nothing says when it is.
+                    if wayland {
+                        wakes.push(tick);
+                    }
+                }
             }
         }
         self.last_frame = now;
@@ -594,21 +600,21 @@ impl Quill {
 
     // ---- clipboard ----
 
-    fn clipboard(&mut self) -> Option<&mut Clipboard> {
+    fn clipboard(&mut self) -> Option<&mut Clip> {
         if self.clipboard.is_none() {
-            self.clipboard = Clipboard::new().ok();
+            self.clipboard = self.window.as_ref().and_then(|w| Clip::new(w));
         }
         self.clipboard.as_mut()
     }
 
     fn store(&mut self, kind: LinuxClipboardKind, text: String) {
         if let Some(c) = self.clipboard() {
-            let _ = c.set().clipboard(kind).text(text);
+            c.store(kind, text);
         }
     }
 
     fn read(&mut self, kind: LinuxClipboardKind) -> Option<String> {
-        self.clipboard()?.get().clipboard(kind).text().ok().filter(|t| !t.is_empty())
+        self.clipboard()?.read(kind).filter(|t| !t.is_empty())
     }
 
     fn copy_selection(&mut self, kind: LinuxClipboardKind) -> bool {
@@ -783,13 +789,12 @@ impl Quill {
         if self.settings.on(Id::TitleBar) || window.fullscreen().is_some() || window.is_maximized() {
             return None;
         }
-        let size = window.inner_size();
-        edge_at(self.mouse, size)
+        edge_at(self.mouse, window.inner_size(), self.settings.scale)
     }
 
     /// The strip along the top works as an invisible title bar, even with no padding.
     fn on_drag_strip(&self) -> bool {
-        let strip = self.frame().origin().max(10) as f64;
+        let strip = self.frame().origin().max(self.settings.scaled(10) as usize) as f64;
         self.mouse.y < strip && !self.settings.on(Id::TitleBar)
     }
 
@@ -1051,10 +1056,11 @@ fn drag_scroll(y: f64, height: f64, edge: f64) -> i32 {
 }
 
 /// The edge of a window this size that the pointer is on.
-fn edge_at(mouse: PhysicalPosition<f64>, size: PhysicalSize<u32>) -> Option<ResizeDirection> {
+fn edge_at(mouse: PhysicalPosition<f64>, size: PhysicalSize<u32>, scale: f32) -> Option<ResizeDirection> {
+    let grip = RESIZE_GRIP * scale as f64;
     let (x, y) = (mouse.x, mouse.y);
-    let (n, s) = (y < RESIZE_GRIP, y >= size.height as f64 - RESIZE_GRIP);
-    let (w, e) = (x < RESIZE_GRIP, x >= size.width as f64 - RESIZE_GRIP);
+    let (n, s) = (y < grip, y >= size.height as f64 - grip);
+    let (w, e) = (x < grip, x >= size.width as f64 - grip);
     Some(match (n, s, w, e) {
         (true, _, true, _) => ResizeDirection::NorthWest,
         (true, _, _, true) => ResizeDirection::NorthEast,
@@ -1081,8 +1087,38 @@ fn remember(window: &Window, place: &mut Option<Place>) {
     let maximized = window.is_maximized();
     match place {
         Some(p) if maximized => p.maximized = true,
+        _ if on_wayland(window) => {
+            let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+            let (w, h) = (size.width.round() as i32, size.height.round() as i32);
+            *place = Some(Place { rect: keep_place(*place, w, h), maximized });
+        }
         _ => *place = rect_of(window).map(|rect| Place { rect, maximized }),
     }
+}
+
+/// Wayland does not say where a window is, so whatever X11 last remembered stays.
+fn keep_place(old: Option<Place>, w: i32, h: i32) -> Rect {
+    let (x, y) = old.map_or((0, 0), |p| (p.rect.x, p.rect.y));
+    Rect::new(x, y, w, h)
+}
+
+fn on_wayland(window: &Window) -> bool {
+    crate::wayland::display(window).is_some()
+}
+
+/// How much bigger things have to be on this window's screen. X11 does not do this.
+fn scale_of(window: &Window) -> f32 {
+    if on_wayland(window) { (window.scale_factor() as f32).clamp(0.5, 8.0) } else { 1.0 }
+}
+
+/// A window's size, which Wayland counts before the screen's scale.
+fn size_of(el: &ActiveEventLoop, w: u32, h: u32) -> WindowSizeOf {
+    if el.is_wayland() { LogicalSize::new(w, h).into() } else { PhysicalSize::new(w, h).into() }
+}
+
+/// Where title bars are up to us, the look of Quill's. Choosing here also saves asking the desktop.
+fn themed(el: &ActiveEventLoop, attrs: WindowAttributes) -> WindowAttributes {
+    if el.is_wayland() { attrs.with_theme(Some(Theme::Dark)) } else { attrs }
 }
 
 pub fn screens(el: &ActiveEventLoop) -> Vec<Rect> {
@@ -1095,6 +1131,9 @@ pub fn screens(el: &ActiveEventLoop) -> Vec<Rect> {
         return found;
     }
     // Virtual machines and remote desktops do not always list any monitors.
+    if el.is_wayland() {
+        return vec![];
+    }
     use x11rb::connection::Connection;
     x11rb::connect(None)
         .ok()
@@ -1124,22 +1163,26 @@ impl ApplicationHandler<AppEvent> for Quill {
             return;
         }
         let s = &self.settings;
-        let size = PhysicalSize::new(START_SIZE.0, START_SIZE.1);
+        let size = size_of(el, START_SIZE.0, START_SIZE.1);
         let remembered = self.places.main.filter(|_| s.on(Id::Remember));
-        let mut attrs = Window::default_attributes()
+        let mut attrs = themed(el, Window::default_attributes())
             .with_title(TITLE)
             .with_name("quill", "quill")
             .with_window_icon(Icon::from_rgba(logo::icon(64), 64, 64).ok())
             .with_decorations(s.on(Id::TitleBar))
-            .with_min_inner_size(PhysicalSize::new(320, 200))
+            .with_min_inner_size(size_of(el, 320, 200))
             .with_inner_size(size);
         if let Some(p) = remembered {
-            let r = place::fit(p.rect, &screens(el));
-            attrs = attrs.with_inner_size(PhysicalSize::new(r.w as u32, r.h as u32));
+            // Wayland keeps windows on the screen by itself.
+            let r = if el.is_wayland() { p.rect } else { place::fit(p.rect, &screens(el)) };
+            attrs = attrs.with_inner_size(size_of(el, r.w as u32, r.h as u32));
             // A second window is left for the desktop to place, so it does not hide the first.
             if self.places.first() {
                 attrs = attrs.with_position(PhysicalPosition::new(r.x, r.y)).with_maximized(p.maximized);
             }
+        }
+        if let Some(token) = self.token.take() {
+            attrs = attrs.with_activation_token(ActivationToken::from_raw(token));
         }
         let window = match el.create_window(attrs) {
             Ok(window) => Rc::new(window),
@@ -1148,16 +1191,23 @@ impl ApplicationHandler<AppEvent> for Quill {
                 return el.exit();
             }
         };
-        let surface = softbuffer::Context::new(window.clone())
-            .and_then(|context| softbuffer::Surface::new(&context, window.clone()));
-        match surface {
+        match Surface::new(&window) {
             Ok(surface) => self.surface = Some(surface),
             Err(e) => {
                 eprintln!("quill: could not draw to the window: {e}");
                 return el.exit();
             }
         }
+        self.settings.scale = scale_of(&window);
+        if self.settings.scale != 1.0 {
+            self.fonts.update(&self.settings);
+        }
+        let wayland = on_wayland(&window);
         self.window = Some(window);
+        if wayland {
+            // Wayland only lets us copy with a key or click that the clipboard saw too.
+            self.clipboard();
+        }
         if self.settings.int(Id::Opacity) < 100 {
             self.apply_opacity();
         }
@@ -1218,6 +1268,14 @@ impl ApplicationHandler<AppEvent> for Quill {
         }
         match event {
             WindowEvent::CloseRequested => el.exit(),
+            // A resize always follows, which draws everything again.
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let scale = self.window.as_ref().map_or(1.0, |w| scale_of(w));
+                if self.settings.scale != scale {
+                    self.settings.scale = scale;
+                    self.fonts.update(&self.settings);
+                }
+            }
             WindowEvent::Moved(_) => self.places_at = Some(Instant::now() + SETTLED),
             WindowEvent::Resized(_) => {
                 self.places_at = Some(Instant::now() + SETTLED);
@@ -1281,8 +1339,12 @@ impl ApplicationHandler<AppEvent> for Quill {
         }
     }
 
-    fn exiting(&mut self, _: &ActiveEventLoop) {
+    fn exiting(&mut self, el: &ActiveEventLoop) {
         self.shut_down();
+        // On Wayland these must not outlive the connection, which closes next.
+        if el.is_wayland() {
+            (self.menu, self.surface, self.clipboard, self.window) = (None, None, None, None);
+        }
     }
 }
 
@@ -1317,6 +1379,27 @@ mod tests {
         let way = |y| drag_scroll(y, 600.0, 29.0);
         assert_eq!([way(-50.0), way(5.0), way(20.0), way(300.0), way(580.0), way(590.0), way(900.0)], [1, 1, 0, 0, 0, -1, -1]);
         assert_eq!([drag_scroll(0.0, 600.0, 0.0), drag_scroll(599.0, 600.0, 0.0), drag_scroll(5.0, 600.0, 0.0)], [1, -1, 0]);
+    }
+
+    #[test]
+    fn a_wayland_size_does_not_lose_where_x11_was() {
+        let old = Place { rect: Rect::new(40, 50, 800, 600), maximized: false };
+        assert_eq!(keep_place(Some(old), 900, 500), Rect::new(40, 50, 900, 500));
+        assert_eq!(keep_place(None, 900, 500), Rect::new(0, 0, 900, 500));
+    }
+
+    #[test]
+    fn everything_grows_with_the_screen() {
+        let mut s = Settings::default();
+        assert_eq!((frame(800, 600, &s).border, frame(800, 600, &s).padding), (1, 28));
+        s.scale = 1.5;
+        assert_eq!((frame(800, 600, &s).border, frame(800, 600, &s).padding), (2, 42));
+        s.scale = 0.5;
+        assert_eq!(s.px(Id::BorderWidth), 1, "a thin border does not vanish");
+        s.set(Id::BorderWidth, Value::Int(0));
+        assert_eq!(s.px(Id::BorderWidth), 0, "and none stays none");
+        let grip = |scale| edge_at(PhysicalPosition::new(8.0, 300.0), PhysicalSize::new(800, 600), scale);
+        assert_eq!((grip(1.0), grip(2.0)), (None, Some(ResizeDirection::West)));
     }
 
     #[test]

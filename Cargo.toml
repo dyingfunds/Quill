@@ -1,13 +1,13 @@
 [package]
 name = "quill"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 rust-version = "1.89"
 description = "A small, fast, black and white terminal with a ninja trail"
 license = "MIT"
 repository = "https://github.com/dyingfunds/Quill"
 readme = "README.md"
-keywords = ["terminal", "terminal-emulator", "x11"]
+keywords = ["terminal", "terminal-emulator", "x11", "wayland"]
 categories = ["command-line-utilities"]
 publish = false
 
@@ -16,8 +16,14 @@ alacritty_terminal = "0.26.0"
 arboard = { version = "3.7.0", default-features = false }
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen"] }
 swash = "0.2.10"
-winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06"] }
+winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "rwh_06"] }
 x11rb = { version = "0.13", default-features = false }
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+# The same toolkit version as winit, or it would be built in twice.
+smithay-clipboard = "=0.7.2"
+memmap2 = "0.9"
+rustix = { version = "1", features = ["fs"] }
 
 [profile.release]
 opt-level = 3

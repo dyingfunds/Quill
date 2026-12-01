@@ -136,7 +136,7 @@ impl Fonts {
             self.styles = [load_style(family, 0), None, None, None];
         }
         // 12pt is 16 pixels.
-        self.px = settings.int(Id::FontSize) as f32 * 96.0 / 72.0;
+        self.px = settings.int(Id::FontSize) as f32 * 96.0 / 72.0 * settings.scale;
         self.weight = settings.int(Id::FontWeight) as f32 * self.px / 16.0 * 0.1;
         self.ascii = (0..512).map(|_| None).collect();
         self.cache.clear();

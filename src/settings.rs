@@ -216,6 +216,8 @@ pub struct Settings {
     values: Vec<Value>,
     /// The last colors that were not a theme's, kept while a theme is chosen.
     custom: Option<[u32; 22]>,
+    /// How many pixels the screen wants for each one asked for. Never saved, and always 1 on X11.
+    pub scale: f32,
 }
 
 pub fn def(id: Id) -> &'static Def {
@@ -283,7 +285,7 @@ pub fn default_value(id: Id) -> Value {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { values: DEFS.iter().map(|d| default_value(d.id)).collect(), custom: None }
+        Settings { values: DEFS.iter().map(|d| default_value(d.id)).collect(), custom: None, scale: 1.0 }
     }
 }
 
@@ -306,6 +308,14 @@ impl Settings {
     /// A percentage as a fraction.
     pub fn frac(&self, id: Id) -> f32 {
         self.int(id) as f32 / 100.0
+    }
+    /// A size in pixels, as many as the screen needs. Something is never scaled to nothing.
+    pub fn px(&self, id: Id) -> i32 {
+        let n = self.int(id);
+        self.scaled(n).max(n.min(1))
+    }
+    pub fn scaled(&self, n: i32) -> i32 {
+        (n as f32 * self.scale).round() as i32
     }
     pub fn ansi(&self, i: usize) -> u32 {
         self.color(THEME_IDS[6 + i])
