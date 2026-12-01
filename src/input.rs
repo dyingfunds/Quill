@@ -67,12 +67,12 @@ pub fn encode_key(key: &Key, text: Option<&str>, mods: ModifiersState, mode: Ter
 }
 
 pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
+    // Hidden control characters would act as key presses, or end the bracket early and run commands.
+    let safe: String = text.chars().filter(|&c| !c.is_control() || matches!(c, '\t' | '\n' | '\r')).collect();
     if mode.contains(TermMode::BRACKETED_PASTE) {
-        // Drop escapes so pasted text cannot end the bracket early and run commands.
-        let safe: String = text.chars().filter(|&c| c != '\x1b' && c != '\x03' && c != '\u{9b}').collect();
         format!("\x1b[200~{safe}\x1b[201~").into_bytes()
     } else {
-        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+        safe.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
     }
 }
 
@@ -125,6 +125,13 @@ mod tests {
         let out = encode_paste("a\x1b[201~b\n", TermMode::BRACKETED_PASTE);
         assert_eq!(out, b"\x1b[200~a[201~b\n\x1b[201~");
         assert_eq!(encode_paste("a\r\nb\n", TermMode::NONE), b"a\rb\r");
+    }
+
+    #[test]
+    fn pastes_have_no_hidden_key_presses() {
+        let text = "é\t日\x1b:q\x03\x04\x08\x7f\0\u{85}\u{9b}😀\n";
+        assert_eq!(encode_paste(text, TermMode::NONE), "é\t日:q😀\r".as_bytes());
+        assert_eq!(encode_paste(text, TermMode::BRACKETED_PASTE), "\x1b[200~é\t日:q😀\n\x1b[201~".as_bytes());
     }
 
     #[test]
