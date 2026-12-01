@@ -92,31 +92,31 @@ macro_rules! settings {
 }
 
 settings! {
-    Theme "theme" Look "Theme" "Sets every color below at once." Choice(0, &["Ink", "Paper", "Mono", "Midnight", "Phosphor", "Amber", "Blush", "Custom"])
-    Background "background" Look "Background" "" Color(0x0a0a0a)
-    Foreground "foreground" Look "Text" "" Color(0xf2f2f2)
-    Selection "selection" Look "Selection" "Behind text you highlight." Color(0x3d3d3d)
-    Border "border_color" Look "Border" "The line around the window." Color(0xf2f2f2)
+    Theme "theme" Look "Theme" "Sets every color below at once." Choice(0, &["Mono", "Paper", "Ink", "Midnight", "Phosphor", "Amber", "Blush", "Custom"])
+    Background "background" Look "Background" "" Color(0x000000)
+    Foreground "foreground" Look "Text" "" Color(0xffffff)
+    Selection "selection" Look "Selection" "Behind text you highlight." Color(0x444444)
+    Border "border_color" Look "Border" "The line around the window." Color(0xffffff)
     Saturation "program_colors" Look "Program colors" "How colorful programs may be. 0% is pure black and white." Slider(100, 0, 100, 5, "%")
     BoldBright "bold_is_bright" Look "Bright bold text" "Bold text uses the brighter color." Toggle(false)
-    Ansi0 "black" Look "Black" "" Color(0x1c1c1c)
-    Ansi1 "red" Look "Red" "" Color(0xd7555f)
-    Ansi2 "green" Look "Green" "" Color(0x8fbf8f)
-    Ansi3 "yellow" Look "Yellow" "" Color(0xd9b877)
-    Ansi4 "blue" Look "Blue" "" Color(0x7f9fc9)
-    Ansi5 "magenta" Look "Magenta" "" Color(0xb98fbf)
-    Ansi6 "cyan" Look "Cyan" "" Color(0x84bdbd)
-    Ansi7 "white" Look "White" "" Color(0xd0d0d0)
+    Ansi0 "black" Look "Black" "" Color(0x1a1a1a)
+    Ansi1 "red" Look "Red" "" Color(0xb4b4b4)
+    Ansi2 "green" Look "Green" "" Color(0xd2d2d2)
+    Ansi3 "yellow" Look "Yellow" "" Color(0xe6e6e6)
+    Ansi4 "blue" Look "Blue" "" Color(0x969696)
+    Ansi5 "magenta" Look "Magenta" "" Color(0xaaaaaa)
+    Ansi6 "cyan" Look "Cyan" "" Color(0xc8c8c8)
+    Ansi7 "white" Look "White" "" Color(0xdcdcdc)
     Ansi8 "bright_black" Look "Bright black" "" Color(0x5a5a5a)
-    Ansi9 "bright_red" Look "Bright red" "" Color(0xf07f87)
-    Ansi10 "bright_green" Look "Bright green" "" Color(0xb0dcb0)
-    Ansi11 "bright_yellow" Look "Bright yellow" "" Color(0xf0d59b)
-    Ansi12 "bright_blue" Look "Bright blue" "" Color(0xa6c3ea)
-    Ansi13 "bright_magenta" Look "Bright magenta" "" Color(0xd6b0dc)
-    Ansi14 "bright_cyan" Look "Bright cyan" "" Color(0xa9dede)
+    Ansi9 "bright_red" Look "Bright red" "" Color(0xc8c8c8)
+    Ansi10 "bright_green" Look "Bright green" "" Color(0xe6e6e6)
+    Ansi11 "bright_yellow" Look "Bright yellow" "" Color(0xf5f5f5)
+    Ansi12 "bright_blue" Look "Bright blue" "" Color(0xafafaf)
+    Ansi13 "bright_magenta" Look "Bright magenta" "" Color(0xbebebe)
+    Ansi14 "bright_cyan" Look "Bright cyan" "" Color(0xdcdcdc)
     Ansi15 "bright_white" Look "Bright white" "" Color(0xffffff)
 
-    Font "font" Text "Font" "Monospace fonts installed on this computer." Font("Nimbus Mono PS")
+    Font "font" Text "Font" "Monospace fonts installed on this computer." Font("FreeMono")
     FontSize "font_size" Text "Size" "Ctrl + and Ctrl - also work." Slider(12, 6, 48, 1, " pt")
     LineHeight "line_height" Text "Line height" "" Slider(100, 80, 200, 5, "%")
     LetterSpacing "letter_spacing" Text "Letter spacing" "" Slider(0, -3, 12, 1, " px")
@@ -126,15 +126,15 @@ settings! {
     Italic "italic" Text "Show italics" "" Toggle(true)
 
     CursorShape "cursor_shape" Cursor "Shape" "" Choice(0, &["Beam", "Block", "Underline"])
-    CursorSize "cursor_thickness" Cursor "Thickness" "For the beam and underline shapes." Slider(2, 1, 8, 1, " px")
+    CursorSize "cursor_thickness" Cursor "Thickness" "For the beam and underline shapes." Slider(1, 1, 8, 1, " px")
     CursorColor "cursor_color" Cursor "Color" "" Color(0xffffff)
-    Blink "cursor_flash" Cursor "Flash" "" Choice(1, &["Off", "Flash", "Pulse"])
+    Blink "cursor_flash" Cursor "Flash" "" Choice(2, &["Off", "Flash", "Pulse"])
     BlinkSpeed "cursor_flash_speed" Cursor "Flash speed" "Time between flashes." Slider(530, 150, 1500, 10, " ms")
     BlinkPause "cursor_solid_while_typing" Cursor "Stay solid while typing" "" Toggle(true)
     Glide "cursor_glide" Cursor "Glide" "Slide to the next letter instead of jumping." Toggle(true)
-    GlideSpeed "cursor_glide_time" Cursor "Glide time" "Lower is snappier." Slider(90, 20, 400, 10, " ms") ; Glide
+    GlideSpeed "cursor_glide_time" Cursor "Glide time" "Lower is snappier." Slider(180, 20, 400, 10, " ms") ; Glide
     AppCursor "programs_set_cursor" Cursor "Programs can change it" "Lets editors like vim switch the shape." Toggle(true)
-    Hollow "cursor_hollow" Cursor "Outline when unfocused" "" Toggle(true)
+    Hollow "cursor_hollow" Cursor "Outline when unfocused" "" Toggle(false)
 
     Trail "trail" Trail "Ninja trail" "A slash that follows the cursor." Toggle(true)
     TrailStyle "trail_style" Trail "Style" "" Choice(0, &["Blade", "Ribbon", "Ghosts"]) ; Trail
@@ -143,21 +143,21 @@ settings! {
     TrailWidth "trail_width" Trail "Width" "Compared to the cursor." Slider(75, 10, 200, 5, "%") ; Trail
     TrailOpacity "trail_opacity" Trail "Brightness" "" Slider(60, 5, 100, 5, "%") ; Trail
     TrailGlow "trail_glow" Trail "Glow" "" Slider(35, 0, 100, 5, "%") ; Trail
-    Sparks "trail_sparks" Trail "Sparks" "Little specks thrown off as you type." Slider(0, 0, 12, 1, "") ; Trail
+    Sparks "trail_sparks" Trail "Sparks" "Little specks thrown off as you type." Slider(1, 0, 12, 1, "") ; Trail
     TrailMatch "trail_matches_cursor" Trail "Same color as cursor" "" Toggle(true) ; Trail
     TrailColor "trail_color" Trail "Trail color" "Used when the switch above is off." Color(0xffffff) ; Trail
 
     Splash "opening" Opening "Opening animation" "Press any key to skip it." Toggle(true)
     SplashStyle "opening_style" Opening "Style" "" Choice(0, &["Quill", "Slice", "Fade"]) ; Splash
-    SplashTime "opening_time" Opening "Length" "" Slider(1500, 400, 4000, 100, " ms") ; Splash
-    SplashName "opening_name" Opening "Show the name" "Writes \"quill\" under the feather." Toggle(true) ; Splash
-    SplashSize "opening_logo_size" Opening "Feather size" "" Slider(100, 40, 200, 10, "%") ; Splash
+    SplashTime "opening_time" Opening "Length" "" Slider(1000, 400, 4000, 100, " ms") ; Splash
+    SplashName "opening_name" Opening "Show the name" "Writes \"quill\" under the feather." Toggle(false) ; Splash
+    SplashSize "opening_logo_size" Opening "Feather size" "" Slider(40, 40, 200, 10, "%") ; Splash
 
     Padding "padding" Window "Padding" "Space around the text." Slider(28, 0, 120, 2, " px")
-    BorderWidth "border_width" Window "Border" "" Slider(2, 0, 12, 1, " px")
+    BorderWidth "border_width" Window "Border" "" Slider(1, 0, 12, 1, " px")
     Opacity "opacity" Window "Opacity" "Needs a desktop with compositing." Slider(100, 30, 100, 5, "%")
     Remember "remember_window" Window "Remember size and place" "Open where you last closed it." Toggle(true)
-    Width "start_width" Window "Starting width" "Used when there is nothing to remember." Slider(1088, 320, 3840, 8, " px")
+    Width "start_width" Window "Starting width" "Used when there is nothing to remember." Slider(1072, 320, 3840, 8, " px")
     Height "start_height" Window "Starting height" "" Slider(605, 200, 2160, 5, " px")
     TitleBar "title_bar" Window "Title bar" "Your desktop's own title bar." Toggle(false)
     OnTop "always_on_top" Window "Keep on top" "Stay above other windows." Toggle(false)
@@ -165,7 +165,7 @@ settings! {
     Fps "frame_rate" Window "Frame rate" "Higher is smoother and uses more power." Choice(1, &["30", "60", "120", "144"])
 
     Prompt "prompt" Terminal "Prompt" "Works in fish and bash. Applies to new windows." Choice(0, &["Cursor only", "My shell's"])
-    Greeting "greeting" Terminal "Shell greeting" "fish's welcome message. Applies to new windows." Toggle(false)
+    Greeting "greeting" Terminal "Shell greeting" "fish's welcome message. Applies to new windows." Toggle(true)
     Shell "shell" Terminal "Shell" "Applies to new windows." Text("", "Your login shell")
     StartDir "start_folder" Terminal "Start folder" "Applies to new windows." Text("", "Your home folder")
     Scrollback "scrollback" Terminal "Scrollback" "Lines of history to keep." Slider(10000, 0, 100000, 1000, "")
@@ -188,18 +188,18 @@ pub const THEME_IDS: [Id; 22] = [
 
 /// Background, text, selection, border, cursor, trail, then the sixteen ANSI colors.
 pub const THEMES: [[u32; 22]; 7] = [
-    // Ink
-    [0x0a0a0a, 0xf2f2f2, 0x3d3d3d, 0xf2f2f2, 0xffffff, 0xffffff,
-     0x1c1c1c, 0xd7555f, 0x8fbf8f, 0xd9b877, 0x7f9fc9, 0xb98fbf, 0x84bdbd, 0xd0d0d0,
-     0x5a5a5a, 0xf07f87, 0xb0dcb0, 0xf0d59b, 0xa6c3ea, 0xd6b0dc, 0xa9dede, 0xffffff],
-    // Paper
-    [0xffffff, 0x111111, 0xd6d6d6, 0x111111, 0x000000, 0x000000,
-     0x111111, 0xb3261e, 0x2f7d32, 0x8a6100, 0x1f5fae, 0x8a3b91, 0x0f7474, 0x6b6b6b,
-     0x4a4a4a, 0xd1433a, 0x3f9a43, 0xa87800, 0x3579cc, 0xa553ad, 0x1c9090, 0x8c8c8c],
     // Mono
     [0x000000, 0xffffff, 0x444444, 0xffffff, 0xffffff, 0xffffff,
      0x1a1a1a, 0xb4b4b4, 0xd2d2d2, 0xe6e6e6, 0x969696, 0xaaaaaa, 0xc8c8c8, 0xdcdcdc,
      0x5a5a5a, 0xc8c8c8, 0xe6e6e6, 0xf5f5f5, 0xafafaf, 0xbebebe, 0xdcdcdc, 0xffffff],
+    // Paper
+    [0xffffff, 0x111111, 0xd6d6d6, 0x111111, 0x000000, 0x000000,
+     0x111111, 0xb3261e, 0x2f7d32, 0x8a6100, 0x1f5fae, 0x8a3b91, 0x0f7474, 0x6b6b6b,
+     0x4a4a4a, 0xd1433a, 0x3f9a43, 0xa87800, 0x3579cc, 0xa553ad, 0x1c9090, 0x8c8c8c],
+    // Ink
+    [0x0a0a0a, 0xf2f2f2, 0x3d3d3d, 0xf2f2f2, 0xffffff, 0xffffff,
+     0x1c1c1c, 0xd7555f, 0x8fbf8f, 0xd9b877, 0x7f9fc9, 0xb98fbf, 0x84bdbd, 0xd0d0d0,
+     0x5a5a5a, 0xf07f87, 0xb0dcb0, 0xf0d59b, 0xa6c3ea, 0xd6b0dc, 0xa9dede, 0xffffff],
     // Midnight
     [0x0b1020, 0xdfe6f5, 0x26345c, 0x8fa7e0, 0xc9d7ff, 0x9db8ff,
      0x1a2238, 0xe06c75, 0x8cc99a, 0xe0c07c, 0x7aa2f7, 0xb49be8, 0x7cc4d8, 0xc9d1e5,
@@ -568,7 +568,7 @@ mod tests {
         assert_eq!(s.int(Id::FontSize), 48);
         assert!(s.on(Id::Trail));
         assert_eq!(s.int(Id::CursorShape), 1);
-        assert_eq!(s.text(Id::Font), "Nimbus Mono PS");
+        assert_eq!(s.text(Id::Font), "FreeMono");
         // An unquoted #abc reads as a comment, so it is reported instead of guessed at.
         assert_eq!(problems.len(), 6, "{problems:?}");
     }
@@ -587,7 +587,7 @@ mod tests {
 
     #[test]
     fn editing_the_theme_by_hand_works() {
-        let text = Settings::default().write().replace("theme = \"Ink\"", "theme = \"Paper\"");
+        let text = Settings::default().write().replace("theme = \"Mono\"", "theme = \"Paper\"");
         assert_eq!(Settings::parse(&text).0.color(Id::Background), 0xffffff);
         let (s, _) = Settings::parse("red = \"#ff0000\"\ntheme = \"Paper\"");
         assert_eq!((s.color(Id::Background), s.color(Id::Ansi1)), (0xffffff, 0xff0000));

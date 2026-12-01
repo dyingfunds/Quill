@@ -407,7 +407,8 @@ mod tests {
         assert_eq!(areas[0].h, s.fonts.cell_h as i32);
         assert!(s.feed("").1.is_empty(), "nothing changed, nothing painted");
         assert!(s.cell(0, 0).iter().any(|p| luma(*p) > 150), "the letter is there");
-        assert!(s.cell(5, 0).iter().all(|p| *p == 0x0a0a0a));
+        let background = Settings::default().color(Id::Background);
+        assert!(s.cell(5, 0).iter().all(|p| *p == background));
     }
 
     #[test]

@@ -226,6 +226,9 @@ mod tests {
             for (w, h) in [(400, 240), (120, 40), (30, 300), (3, 3)] {
                 let mut s = Settings::default();
                 s.set(Id::SplashStyle, Value::Int(style));
+                s.set(Id::SplashTime, Value::Int(1500));
+                s.set(Id::SplashName, Value::Bool(true));
+                s.set(Id::SplashSize, Value::Int(100));
                 let frame = Frame { w, h, border: 2, padding: 10 };
                 let base = vec![0x123456; w * h];
                 let start = Instant::now();

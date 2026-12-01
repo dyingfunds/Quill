@@ -599,7 +599,8 @@ mod tests {
 
     #[test]
     fn flashing() {
-        let s = Settings::default();
+        let mut s = Settings::default();
+        s.set(Id::Blink, Value::Int(1));
         assert_eq!(blink(&s, ms(0)).0, 1.0);
         assert_eq!(blink(&s, ms(600)).0, 0.0);
         assert_eq!(blink(&s, ms(0)).1, Some(ms(530)));

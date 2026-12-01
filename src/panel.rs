@@ -1768,7 +1768,7 @@ mod tests {
         b.click(Hot::Swatch(Id::Background));
         b.click(Hot::Hex(Id::Background));
         b.write("#12ab9");
-        assert_eq!(b.s.color(Id::Background), 0x0a0a0a);
+        assert_eq!(b.s.color(Id::Background), 0x000000);
         b.write("f");
         assert_eq!(b.s.color(Id::Background), 0x12ab9f, "applies as soon as it is complete");
         assert_eq!(b.s.int(Id::Theme), CUSTOM_THEME);
@@ -1865,7 +1865,7 @@ mod tests {
         b.s.set(Id::Background, Value::Color(0x123456));
         b.click(Hot::Tab(Section::Look));
         b.click(Hot::Press(Button::ResetPage));
-        assert_eq!((b.s.int(Id::FontSize), b.s.color(Id::Background)), (30, 0x0a0a0a));
+        assert_eq!((b.s.int(Id::FontSize), b.s.color(Id::Background)), (30, 0x000000));
     }
 
     #[test]

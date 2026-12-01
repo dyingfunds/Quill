@@ -9,12 +9,12 @@ use swash::{zeno::Format, FontRef};
 
 /// Where the default font usually is: regular, bold, italic, bold italic.
 /// Looking here first is quicker than asking fontconfig, so Quill opens sooner.
-const DEFAULT_FONT: &str = "Nimbus Mono PS";
+const DEFAULT_FONT: &str = "FreeMono";
 const DEFAULT_FILES: [&str; 4] = [
-    "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf",
-    "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Bold.otf",
-    "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Italic.otf",
-    "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-BoldItalic.otf",
+    "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeMonoBold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeMonoOblique.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeMonoBoldOblique.ttf",
 ];
 
 pub struct Glyph {
