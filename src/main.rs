@@ -7,18 +7,22 @@ mod font;
 mod input;
 mod logo;
 mod panel;
+mod pictures;
 mod place;
+mod pty;
 mod render;
 mod settings;
 mod shell;
 mod splash;
 mod update;
 
-use alacritty_terminal::event_loop::{EventLoop as PtyLoop, Msg};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::Processor;
+use pictures::Pictures;
+use pty::Msg;
+use render::CellSize;
 use app::{AppEvent, Proxy, Quill};
 use settings::{Id, Settings};
 use std::sync::atomic::AtomicBool;
@@ -103,17 +107,17 @@ fn main() {
         Ok(pty) => pty,
         Err(e) => fail(&format!("could not start the program: {e}")),
     };
-    let pty_loop = match PtyLoop::new(term.clone(), proxy.clone(), pty, false, false) {
-        Ok(pty_loop) => pty_loop,
+    let pictures = Arc::new(Pictures::default());
+    pictures.set_cell(CellSize { w: fonts.cell_w, h: fonts.cell_h });
+    let (sender, _io) = match pty::start(term.clone(), pictures.clone(), proxy.clone(), pty) {
+        Ok(started) => started,
         Err(e) => fail(&format!("could not talk to the program: {e}")),
     };
-    let sender = pty_loop.channel();
-    let _io = pty_loop.spawn();
 
-    let mut quill = Quill::new(settings, config, term, sender.clone(), proxy, fonts, size, places);
+    let mut quill = Quill::new(settings, config, term, sender.clone(), pictures, proxy, fonts, size, places);
     let result = event_loop.run_app(&mut quill);
     // Leaving closes the pty, which is what tells the shell that the window has gone.
-    let _ = sender.send(Msg::Shutdown);
+    sender.send(Msg::Shutdown);
     if let Err(e) = result {
         fail(&format!("the window stopped working: {e}"));
     }

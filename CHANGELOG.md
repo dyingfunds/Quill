@@ -2,6 +2,15 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.3] - 2026-12-01
+
+### Added
+
+- Pictures. Programs that use the Kitty graphics protocol can show them, for example
+  `chafa -f kitty photo.png`. They scroll with the text, scale with the font size, and follow the Program
+  colors setting. Only pictures sent through the terminal are shown: Quill never opens a file because a
+  program asked it to. Animations are not supported.
+
 ## [0.2.2] - 2026-11-30
 
 ### Changed
@@ -23,6 +32,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.3]: https://github.com/dyingfunds/Quill/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/dyingfunds/Quill/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/dyingfunds/Quill/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/dyingfunds/Quill/releases/tag/v0.2.0

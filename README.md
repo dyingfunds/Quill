@@ -24,6 +24,8 @@ nearly everything about it.
   can turn it back on.
 - **Themes.** Seven to start from, every color can be changed, and a slider turns all program
   output black and white.
+- **Pictures.** Shows real ones from programs that use the Kitty graphics protocol, such as
+  `chafa -f kitty photo.png`.
 - **Remembers its place.** Opens where you last closed it, at the same size.
 - **Updates itself.** Checks GitHub for a newer version, and installs it when you say so.
 - **Light.** Drawn on the CPU, repainting only what changed. No GPU needed.

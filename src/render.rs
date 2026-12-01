@@ -2,6 +2,7 @@
 
 use crate::canvas::{blend, luma, Rect};
 use crate::font::Fonts;
+use crate::pictures::{self, over, Pictures, Placement, Reader, Scaled, Tile};
 use crate::settings::{Id, Settings};
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
@@ -10,6 +11,11 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Scaled pictures kept ready to draw, in pixels. Anything over this is scaled again when drawn.
+const KEEP_SCALED: usize = 16_000_000;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Cell {
@@ -20,6 +26,14 @@ struct Cell {
     bg: u32,
     line: u32,
     flags: Flags,
+    tile: Option<Tile>,
+}
+
+/// How big one cell is, in pixels.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct CellSize {
+    pub w: usize,
+    pub h: usize,
 }
 
 /// Every color the terminal can name, worked out once from the settings.
@@ -140,11 +154,16 @@ pub struct Renderer {
     rows: usize,
     now: Vec<Cell>,
     shown: Vec<Cell>,
+    /// The pictures on screen.
+    placements: HashMap<u32, Arc<Placement>>,
+    scaled: HashMap<u32, Scaled>,
+    /// The cell size and saturation they were scaled for.
+    scaled_for: (CellSize, u32),
 }
 
 impl Renderer {
     /// Copy what is on screen. Runs with the terminal locked, so it only copies.
-    pub fn snapshot<T: EventListener>(&mut self, term: &Term<T>, palette: &Palette) -> Option<CursorCell> {
+    pub fn snapshot<T: EventListener>(&mut self, term: &Term<T>, palette: &Palette, pictures: &Pictures) -> Option<CursorCell> {
         let (cols, rows) = (term.columns(), term.screen_lines());
         if (cols, rows) != (self.cols, self.rows) {
             (self.cols, self.rows) = (cols, rows);
@@ -156,9 +175,13 @@ impl Renderer {
         let colors = content.colors;
         let offset = content.display_offset as i32;
         let grid = term.grid();
+        let store = pictures.store();
+        let mut reader = Reader::default();
+        self.placements.clear();
         for row in 0..rows {
             let line = Line(row as i32 - offset);
             let src = &grid[line];
+            reader.new_row();
             for col in 0..cols {
                 let cell = &src[Column(col)];
                 let flags = cell.flags;
@@ -188,8 +211,27 @@ impl Renderer {
                     }
                 }
                 let hidden = Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
+                let tile = match cell.c {
+                    pictures::MARK => store.cell_tile(cell, col),
+                    pictures::PLACEHOLDER => reader.read(cell, &store),
+                    _ => {
+                        reader.new_row();
+                        None
+                    }
+                };
+                let picture = matches!(cell.c, pictures::MARK | pictures::PLACEHOLDER);
+                if let Some(t) = tile {
+                    if let Some(p) = store.get(t.key) {
+                        self.placements.entry(t.key).or_insert_with(|| p.clone());
+                    }
+                }
+                if picture {
+                    // What the cell says is for finding the picture. None of it is to be drawn.
+                    self.now.push(Cell { c: ' ', marks: ['\0'; 2], fg: 0, bg, line: 0, flags: Flags::empty(), tile });
+                    continue;
+                }
                 let c = if flags.intersects(hidden) { ' ' } else { cell.c };
-                self.now.push(Cell { c, marks, fg, bg, line: underline, flags });
+                self.now.push(Cell { c, marks, fg, bg, line: underline, flags, tile: None });
             }
         }
         let cursor = content.cursor;
@@ -220,6 +262,13 @@ impl Renderer {
             canvas.fill(frame.inside(), background);
             areas.push(Rect::new(0, 0, w as i32, h as i32));
         }
+        let cell = CellSize { w: fonts.cell_w, h: fonts.cell_h };
+        if self.scaled_for != (cell, palette.saturation) {
+            self.scaled.clear();
+            self.scaled_for = (cell, palette.saturation);
+        }
+        // Pictures that went away are not worth keeping ready.
+        self.scaled.retain(|key, _| self.placements.contains_key(key));
         let mut pen = Pen { w, left, background, border: frame.border, palette, fonts };
         for row in 0..self.rows {
             let range = row * self.cols..(row + 1) * self.cols;
@@ -231,7 +280,14 @@ impl Renderer {
             if y + ch + frame.border > h || left + self.cols * pen.fonts.cell_w + frame.border > w {
                 continue; // The window shrank and the grid has not caught up yet.
             }
-            pen.row(&self.now[range], &mut buf[y * w..(y + ch) * w]);
+            let buf = &mut buf[y * w..(y + ch) * w];
+            pen.row(&self.now[range.clone()], buf);
+            for (col, cell) in self.now[range].iter().enumerate() {
+                if let Some(t) = cell.tile {
+                    let Some(p) = self.placements.get(&t.key) else { continue };
+                    pen.tile(buf, col, t, p, &mut self.scaled);
+                }
+            }
             if !full {
                 match areas.last_mut() {
                     Some(r) if r.bottom() == y as i32 => r.h += ch as i32,
@@ -294,6 +350,40 @@ impl Pen<'_> {
                 for y in y..(y + self.fonts.stroke).min(ch) {
                     buf[y * w + x..y * w + x + cw].fill(cell.fg);
                 }
+            }
+        }
+    }
+
+    /// One cell's worth of a picture.
+    fn tile(&mut self, buf: &mut [u32], col: usize, t: Tile, p: &Placement, scaled: &mut HashMap<u32, Scaled>) {
+        let cell = CellSize { w: self.fonts.cell_w, h: self.fonts.cell_h };
+        let (x, y, w, h) = p.area(cell);
+        let kept: usize = scaled.values().map(|s| s.data.len()).sum();
+        if !scaled.contains_key(&t.key) && w.saturating_mul(h) <= KEEP_SCALED.saturating_sub(kept) {
+            let mut s = p.scale(cell);
+            s.data.iter_mut().for_each(|c| *c = *c & 0xff000000 | self.palette.fade(*c & 0xffffff));
+            scaled.insert(t.key, s);
+        }
+        let ready = scaled.get(&t.key);
+        for row in 0..cell.h {
+            let py = (t.row as usize * cell.h + row) as i32 - y;
+            if py < 0 || py >= h as i32 {
+                continue;
+            }
+            for i in 0..cell.w {
+                let px = (t.col as usize * cell.w + i) as i32 - x;
+                if px < 0 || px >= w as i32 {
+                    continue;
+                }
+                let color = match ready {
+                    Some(s) => s.data[py as usize * w + px as usize],
+                    None => {
+                        let c = p.sample(px as usize, py as usize, w, h);
+                        c & 0xff000000 | self.palette.fade(c & 0xffffff)
+                    }
+                };
+                let under = &mut buf[row * self.w + self.left + col * cell.w + i];
+                *under = over(*under, color);
             }
         }
     }
@@ -363,12 +453,15 @@ mod tests {
     use super::*;
     use crate::settings::Value;
     use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::sync::FairMutex;
     use alacritty_terminal::term::{test::TermSize, Config};
     use alacritty_terminal::vte::ansi::Processor;
 
     struct Screen {
-        term: Term<VoidListener>,
+        term: FairMutex<Term<VoidListener>>,
         parser: Processor,
+        pictures: Pictures,
+        splitter: pictures::Splitter,
         renderer: Renderer,
         fonts: Fonts,
         palette: Palette,
@@ -382,11 +475,13 @@ mod tests {
             let frame = Frame { w: 20 * fonts.cell_w + 24, h: 5 * fonts.cell_h + 24, border: 2, padding: 10 };
             let term = Term::new(Config::default(), &TermSize::new(20, 5), VoidListener);
             let buf = vec![0; frame.w * frame.h];
-            Screen { term, parser: Processor::new(), renderer: Renderer::default(), fonts, palette: Palette::new(s), frame, buf }
+            let pictures = Pictures::default();
+            pictures.set_cell(CellSize { w: fonts.cell_w, h: fonts.cell_h });
+            Screen { term: FairMutex::new(term), pictures, splitter: Default::default(), parser: Processor::new(), renderer: Renderer::default(), fonts, palette: Palette::new(s), frame, buf }
         }
         fn feed(&mut self, text: &str) -> (Option<CursorCell>, Vec<Rect>) {
-            self.parser.advance(&mut self.term, text.as_bytes());
-            let cursor = self.renderer.snapshot(&self.term, &self.palette);
+            crate::pty::feed(text.as_bytes(), &mut self.splitter, &mut self.parser, &self.term, &self.pictures, &VoidListener);
+            let cursor = self.renderer.snapshot(&self.term.lock(), &self.palette, &self.pictures);
             let areas = self.renderer.paint(&mut self.buf, &self.frame, &mut self.fonts, &self.palette, 0xff00ff, false);
             (cursor, areas)
         }
@@ -418,7 +513,7 @@ mod tests {
             s.feed(text);
         }
         let partial = s.buf.clone();
-        s.renderer.snapshot(&s.term, &s.palette);
+        s.renderer.snapshot(&s.term.lock(), &s.palette, &s.pictures);
         s.renderer.paint(&mut s.buf, &s.frame, &mut s.fonts, &s.palette, 0xff00ff, true);
         assert!(partial == s.buf);
     }
@@ -462,6 +557,52 @@ mod tests {
                 s.feed("gjQ\x1b[1;3;4;9mW┼█é日😀\x1b[4:3mx");
             }
         }
+    }
+
+    /// A picture of one color, `cols` by `rows` cells.
+    fn picture(s: &Screen, keys: &str, cols: usize, rows: usize) -> String {
+        use base64::Engine;
+        let (w, h) = (cols * s.fonts.cell_w, rows * s.fonts.cell_h);
+        let data = base64::engine::general_purpose::STANDARD.encode([255, 0, 0].repeat(w * h));
+        format!("\x1b_Ga=T,f=24,s={w},v={h},{keys};{data}\x1b\\")
+    }
+
+    #[test]
+    fn pictures_are_drawn_and_put_away() {
+        let mut s = Screen::new(&Settings::default());
+        s.feed("ab");
+        let p = picture(&s, "i=1", 2, 2);
+        s.feed(&p);
+        for (col, row) in [(2, 0), (3, 0), (2, 1), (3, 1)] {
+            assert!(s.cell(col, row).iter().all(|p| *p == 0xff0000), "{col} {row}");
+        }
+        assert!(s.cell(4, 0).iter().all(|p| *p != 0xff0000));
+        assert!(s.feed("").1.is_empty(), "a picture at rest is not painted again");
+        let partial = s.buf.clone();
+        s.renderer.snapshot(&s.term.lock(), &s.palette, &s.pictures);
+        s.renderer.paint(&mut s.buf, &s.frame, &mut s.fonts, &s.palette, 0xff00ff, true);
+        assert!(partial == s.buf);
+        s.feed("\x1b_Ga=d\x1b\\");
+        assert!(s.cell(2, 0).iter().all(|p| *p != 0xff0000));
+        assert!(s.renderer.scaled.is_empty());
+    }
+
+    #[test]
+    fn pictures_fade_with_everything_else() {
+        let mut set = Settings::default();
+        set.set(Id::Saturation, Value::Int(0));
+        let mut s = Screen::new(&set);
+        let p = picture(&s, "", 1, 1);
+        s.feed(&p);
+        assert!(s.cell(0, 0).iter().all(|p| *p == luma(0xff0000) * 0x010101));
+    }
+
+    #[test]
+    fn a_picture_too_big_to_keep_scaled_is_still_drawn() {
+        let mut s = Screen::new(&Settings::default());
+        s.feed("\x1b_Ga=T,f=24,s=1,v=1,c=4000,r=4000,C=1;/wAA\x1b\\");
+        assert!(s.cell(19, 4).iter().all(|p| *p == 0xff0000));
+        assert!(s.renderer.scaled.is_empty());
     }
 
     #[test]

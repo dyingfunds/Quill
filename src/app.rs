@@ -6,7 +6,9 @@ use crate::font::{self, Fonts, UiFont};
 use crate::input;
 use crate::logo;
 use crate::panel::{self, Action, Button, Panel};
-use crate::render::{CursorCell, Frame, Palette, Renderer};
+use crate::pictures::{self, Pictures};
+use crate::pty::{Msg, PtySender};
+use crate::render::{CellSize, CursorCell, Frame, Palette, Renderer};
 use crate::settings::{self, default_value, Id, Section, Settings, Value};
 use crate::place::{self, Place, Places};
 use crate::splash::{self, Splash};
@@ -16,7 +18,6 @@ mod menu;
 use menu::Menu;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
-use alacritty_terminal::event_loop::{EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -133,7 +134,8 @@ type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
 pub struct Quill {
     term: Arc<FairMutex<Term<Proxy>>>,
-    pty: EventLoopSender,
+    pty: PtySender,
+    pictures: Arc<Pictures>,
     pending: Arc<AtomicBool>,
     settings: Settings,
     config: PathBuf,
@@ -192,13 +194,14 @@ pub struct Quill {
 impl Quill {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        settings: Settings, config: PathBuf, term: Arc<FairMutex<Term<Proxy>>>, pty: EventLoopSender,
-        proxy: Proxy, fonts: Fonts, size: Size, places: Places,
+        settings: Settings, config: PathBuf, term: Arc<FairMutex<Term<Proxy>>>, pty: PtySender,
+        pictures: Arc<Pictures>, proxy: Proxy, fonts: Fonts, size: Size, places: Places,
     ) -> Quill {
         let now = Instant::now();
         Quill {
             term,
             pty,
+            pictures,
             pending: proxy.pending,
             proxy: proxy.proxy,
             places,
@@ -252,11 +255,11 @@ impl Quill {
         }
         self.save_places();
         self.save();
-        let _ = self.pty.send(Msg::Shutdown);
+        self.pty.send(Msg::Shutdown);
     }
 
     fn write(&self, bytes: impl Into<Vec<u8>>) {
-        let _ = self.pty.send(Msg::Input(bytes.into().into()));
+        self.pty.send(Msg::Input(bytes.into()));
     }
 
     fn mode(&self) -> TermMode {
@@ -281,9 +284,10 @@ impl Quill {
         let size = grid_size(&self.frame(), &self.fonts);
         if size != self.size {
             self.size = size;
-            self.term.lock().resize(size);
+            self.pictures.resize(&mut self.term.lock(), size);
         }
-        let _ = self.pty.send(Msg::Resize(window_size(size, &self.fonts)));
+        self.pictures.set_cell(CellSize { w: self.fonts.cell_w, h: self.fonts.cell_h });
+        self.pty.send(Msg::Resize(window_size(size, &self.fonts)));
         self.motion.hide();
         self.redraw_all();
     }
@@ -431,7 +435,7 @@ impl Quill {
         if self.stale || self.full {
             self.stale = false;
             self.pending.store(false, Ordering::Release);
-            self.cursor = self.renderer.snapshot(&self.term.lock(), &self.palette);
+            self.cursor = self.renderer.snapshot(&self.term.lock(), &self.palette, &self.pictures);
             let border = self.settings.color(Id::Border);
             areas = self.renderer.paint(&mut self.base, &frame, &mut self.fonts, &self.palette, border, self.full);
         }
@@ -586,7 +590,7 @@ impl Quill {
     }
 
     fn copy_selection(&mut self, kind: LinuxClipboardKind) -> bool {
-        let text = self.term.lock().selection_to_string().filter(|t| !t.is_empty());
+        let text = self.term.lock().selection_to_string().map(pictures::strip).filter(|t| !t.is_empty());
         let found = text.is_some();
         if let Some(text) = text {
             self.store(kind, text);

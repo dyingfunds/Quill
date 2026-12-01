@@ -1,6 +1,6 @@
 [package]
 name = "quill"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 rust-version = "1.89"
 description = "A small, fast, black and white terminal with a ninja trail"
@@ -14,6 +14,10 @@ publish = false
 [dependencies]
 alacritty_terminal = "0.26.0"
 arboard = { version = "3.7.0", default-features = false }
+base64 = "0.22"
+flate2 = "1"
+png = "0.18"
+polling = "3"
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen"] }
 swash = "0.2.10"
 winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06"] }
