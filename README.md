@@ -74,7 +74,8 @@ Settings live in `~/.config/quill/config.toml`, which you can also edit by hand.
 
 1. Raise `version` in `Cargo.toml`, and for the `quill` entry in `Cargo.lock`. Running `cargo build` does
    the second one for you.
-2. Upload the changes to the `main` branch.
+2. Describe what changed in [CHANGELOG.md](CHANGELOG.md).
+3. Upload the changes to the `main` branch.
 
 GitHub then tests it, builds it and publishes a release by itself, which takes a few minutes. Everyone's
 Quill offers it as an update from there. Uploads that do not change the version only run the tests.
