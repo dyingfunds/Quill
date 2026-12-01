@@ -4,6 +4,7 @@ use crate::canvas::{Canvas, Rect};
 use crate::cursor::{self, Look, Motion, Shape};
 use crate::font::{self, Fonts, UiFont};
 use crate::input;
+use crate::link::{self, Link};
 use crate::logo;
 use crate::panel::{self, Action, Button, Panel};
 use crate::render::{CursorCell, Frame, Palette, Renderer};
@@ -48,6 +49,8 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Cursor moves this soon after a key press count as typing.
 const TYPING: Duration = Duration::from_millis(400);
 const BELL: Duration = Duration::from_millis(180);
+/// How often to scroll while selecting past the edge.
+const DRAG_SCROLL: Duration = Duration::from_millis(40);
 /// How long settings sit still before they are saved.
 const SAVE_AFTER: Duration = Duration::from_millis(400);
 
@@ -126,6 +129,8 @@ pub fn term_config(s: &Settings) -> Config {
     Config {
         scrolling_history: s.int(Id::Scrollback) as usize,
         default_cursor_style: CursorStyle { shape, blinking: false },
+        // As usual but without the colon, so that https://a.b and file.c:12 are each one word.
+        semantic_escape_chars: ",│`|\"' ()[]{}<>\t".into(),
         ..Config::default()
     }
 }
@@ -186,6 +191,11 @@ pub struct Quill {
     cell: (usize, usize),
     held: Option<u8>,
     selecting: bool,
+    /// When to scroll next, while selecting past the edge.
+    drag_at: Option<Instant>,
+    /// The pointer is over the window, and the link it is on.
+    hovering: bool,
+    link: Option<Link>,
     last_click: Option<(Instant, (usize, usize), u8)>,
     wheel: f64,
 }
@@ -240,6 +250,9 @@ impl Quill {
             cell: (0, 0),
             held: None,
             selecting: false,
+            drag_at: None,
+            hovering: false,
+            link: None,
             last_click: None,
             wheel: 0.0,
             settings,
@@ -295,10 +308,6 @@ impl Quill {
 
     fn terminal_changed(&mut self) {
         (self.stale, self.dirty) = (true, true);
-    }
-
-    fn has_selection(&self) -> bool {
-        self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty())
     }
 
     // ---- remembering the window ----
@@ -425,6 +434,10 @@ impl Quill {
             self.cursor = self.renderer.snapshot(&mut self.term.lock(), &self.palette);
             let border = self.settings.color(Id::Border);
             areas = self.renderer.paint(&mut self.base, &frame, &mut self.fonts, &self.palette, border, self.full);
+            // The text under the pointer may be something else now. Looking for new links waits for a move.
+            if self.link.is_some() {
+                self.link = self.find_link();
+            }
         }
 
         let Some(surface) = &mut self.surface else { return };
@@ -456,6 +469,28 @@ impl Quill {
             let o = frame.origin();
             ((o + c.col * cell.0) as f32, (o + (c.row + 1) * cell.1) as f32)
         });
+
+        if let Some(link) = self.link.as_ref().filter(|_| self.splash.is_none()) {
+            let (o, ink) = (frame.origin(), s.color(Id::Foreground));
+            for (row, first, last) in &link.cells {
+                let y = o + row * cell.1 + self.fonts.underline;
+                let r = Rect::new((o + first * cell.0) as i32, y as i32, ((last - first) * cell.0) as i32, self.fonts.stroke as i32);
+                canvas.clipped(frame.inside(), |c| c.fill(r, ink));
+                self.over.push(r.intersect(frame.inside()));
+            }
+            // Where it goes, when the text does not say.
+            if link.hidden {
+                let ui = self.ui.get_or_insert_with(UiFont::new);
+                let inside = frame.inside();
+                let text = ui.fit(&link.url, 12.0, false, inside.w - 16);
+                let bar = Rect::new(inside.x, inside.bottom() - 22, ui.width(&text, 12.0, false) + 16, 22).intersect(inside);
+                canvas.clipped(inside, |c| {
+                    c.fill(bar, ink);
+                    ui.draw(c, &text, bar.x + 8, bar.bottom() - 7, 12.0, false, s.color(Id::Background), 255);
+                });
+                self.over.push(bar);
+            }
+        }
 
         if let Some(c) = self.cursor {
             let o = frame.origin();
@@ -523,7 +558,7 @@ impl Quill {
 
         if let Some(splash) = &mut self.splash {
             let changed: Vec<Rect> = areas.iter().chain(&self.over).copied().collect();
-            if let Some(r) = splash.draw(&mut canvas, &self.base, &frame, s, &mut self.ui, nib, &changed, now) {
+            if let Some(r) = splash.draw(&mut canvas, &self.base, &frame, s, nib, &changed, now) {
                 wakes.push(tick);
                 self.over.push(r.intersect(frame.inside()));
             } else {
@@ -594,17 +629,6 @@ impl Quill {
         }
     }
 
-    fn select_all(&mut self) {
-        let mut term = self.term.lock();
-        let (top, bottom) = (term.topmost_line(), term.bottommost_line());
-        let last = term.last_column();
-        let mut all = Selection::new(SelectionType::Simple, Point::new(top, Column(0)), Side::Left);
-        all.update(Point::new(bottom, last), Side::Right);
-        term.selection = Some(all);
-        drop(term);
-        self.terminal_changed();
-    }
-
     fn to_bottom(&mut self) {
         let mut term = self.term.lock();
         term.selection = None;
@@ -624,7 +648,12 @@ impl Quill {
         }
         for action in actions {
             match action {
-                Action::Changed(ids) => self.apply(&ids),
+                Action::Changed(ids) => {
+                    if ids.iter().any(|id| settings::for_new_windows(*id)) {
+                        self.panel.say("Open a new window to see this.".into(), Instant::now());
+                    }
+                    self.apply(&ids)
+                }
                 Action::Close => self.close_menu(),
                 Action::CopyText(text) => self.store(LinuxClipboardKind::Clipboard, text),
                 Action::PasteText => {
@@ -646,21 +675,8 @@ impl Quill {
     fn press(&mut self, button: Button) {
         let now = Instant::now();
         match button {
-            Button::Copy => {
-                let copied = self.copy_selection(LinuxClipboardKind::Clipboard);
-                let text = if copied { "Copied." } else { "Highlight some text first, then copy it." };
-                self.panel.say(text.into(), now);
-            }
-            Button::Paste => self.paste(LinuxClipboardKind::Clipboard),
             Button::CheckUpdates => self.check_updates(false),
             Button::InstallUpdate => self.install_update(),
-            Button::SelectAll => self.select_all(),
-            Button::Clear => {
-                self.term.lock().grid_mut().clear_history();
-                // Ctrl+L asks the program to clear and redraw itself.
-                self.write(*b"\x0c");
-                self.terminal_changed();
-            }
             Button::PlayOpening => self.splash = Some(Splash::new()),
             Button::OpenConfig => {
                 // Make sure there is something to open.
@@ -672,7 +688,7 @@ impl Quill {
                     Err(e) => self.panel.say(format!("The config file could not be opened: {e}"), now),
                 }
             }
-            Button::ResetPage | Button::ResetAll => {}
+            Button::ResetAll => {}
         }
     }
 
@@ -822,6 +838,7 @@ impl Quill {
                 self.report(code, false, mode);
             } else if code == 0 && self.selecting {
                 self.selecting = false;
+                self.drag_at = None;
                 self.copy_selection(LinuxClipboardKind::Primary);
                 if self.settings.on(Id::CopyOnSelect) {
                     self.copy_selection(LinuxClipboardKind::Clipboard);
@@ -845,6 +862,11 @@ impl Quill {
         if code == 0 && self.on_drag_strip() {
             let _ = self.window.clone().unwrap().drag_window();
             return;
+        }
+        if code == 0 && !reports && self.mods.control_key() {
+            if let Some(link) = self.find_link() {
+                return link::open(&link.url);
+            }
         }
         if reports {
             self.held = Some(code);
@@ -874,9 +896,76 @@ impl Quill {
         let mut term = self.term.lock();
         let point = Point::new(Line(cell.1 as i32 - term.grid().display_offset() as i32), Column(cell.0));
         term.selection = Some(Selection::new(kind, point, side));
+        if count == 2 {
+            drop_last_colon(&mut term);
+        }
         drop(term);
         self.selecting = true;
         self.terminal_changed();
+    }
+
+    fn extend_selection(&mut self) {
+        let (cell, side) = (self.cell_at(), self.side());
+        let mut term = self.term.lock();
+        let point = Point::new(Line(cell.1 as i32 - term.grid().display_offset() as i32), Column(cell.0));
+        if let Some(selection) = &mut term.selection {
+            selection.update(point, side);
+        }
+        drop(term);
+        self.terminal_changed();
+    }
+
+    fn scroll_selection(&mut self, now: Instant) {
+        self.drag_at = None;
+        let way = drag_scroll(self.mouse.y, self.window_px().height as f64, self.frame().origin() as f64);
+        if !self.selecting || way == 0 {
+            return;
+        }
+        self.drag_at = Some(now + DRAG_SCROLL);
+        let mut term = self.term.lock();
+        let before = term.grid().display_offset();
+        term.scroll_display(Scroll::Delta(way));
+        let moved = term.grid().display_offset() != before;
+        drop(term);
+        if moved {
+            self.extend_selection();
+        }
+    }
+
+    /// The link under the pointer. Programs that use the mouse get it first; shift takes it back.
+    fn find_link(&self) -> Option<Link> {
+        if !self.hovering || self.selecting || self.splash.is_some() || self.edge().is_some() || self.on_drag_strip() {
+            return None;
+        }
+        let o = self.frame().origin() as f64;
+        let (x, y) = (self.mouse.x - o, self.mouse.y - o);
+        let (w, h) = (self.size.cols * self.fonts.cell_w, self.size.rows * self.fonts.cell_h);
+        if x < 0.0 || y < 0.0 || x >= w as f64 || y >= h as f64 || self.reports_mouse(self.mode()) {
+            return None;
+        }
+        let cell = self.cell_at();
+        let term = self.term.lock();
+        let point = Point::new(Line(cell.1 as i32 - term.grid().display_offset() as i32), Column(cell.0));
+        link::at(&term, point)
+    }
+
+    /// Looks for a link again, after the pointer, the keys held or the text changed.
+    fn point(&mut self) {
+        let link = self.find_link();
+        if link != self.link {
+            self.link = link;
+            self.dirty = true;
+        }
+        if !self.hovering {
+            return;
+        }
+        let icon = match self.edge() {
+            Some(edge) if !self.selecting => edge.into(),
+            _ if self.on_drag_strip() => CursorIcon::Default,
+            _ if self.link.is_some() && self.mods.control_key() => CursorIcon::Pointer,
+            _ => CursorIcon::Text,
+        };
+        self.set_icon(icon);
     }
 
     fn set_icon(&mut self, icon: CursorIcon) {
@@ -890,22 +979,15 @@ impl Quill {
 
     fn on_move(&mut self, position: PhysicalPosition<f64>) {
         self.mouse = position;
-        let icon = match self.edge() {
-            Some(edge) if !self.selecting => edge.into(),
-            _ if self.on_drag_strip() => CursorIcon::Default,
-            _ => CursorIcon::Text,
-        };
-        self.set_icon(icon);
+        self.hovering = true;
         let cell = self.cell_at();
         if self.selecting {
-            let side = self.side();
-            let mut term = self.term.lock();
-            let point = Point::new(Line(cell.1 as i32 - term.grid().display_offset() as i32), Column(cell.0));
-            if let Some(selection) = &mut term.selection {
-                selection.update(point, side);
-            }
-            drop(term);
-            self.terminal_changed();
+            self.extend_selection();
+            let way = drag_scroll(position.y, self.window_px().height as f64, self.frame().origin() as f64);
+            self.drag_at = match way {
+                0 => None,
+                _ => self.drag_at.or(Some(Instant::now())),
+            };
         } else if cell != self.cell {
             let mode = self.mode();
             let wanted = mode.contains(TermMode::MOUSE_MOTION)
@@ -915,6 +997,7 @@ impl Quill {
             }
         }
         self.cell = cell;
+        self.point();
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
@@ -947,6 +1030,24 @@ impl Quill {
             self.terminal_changed();
         }
     }
+}
+
+/// "error:" is the word "error".
+fn drop_last_colon<T: EventListener>(term: &mut Term<T>) {
+    let Some(range) = term.selection.as_ref().and_then(|s| s.to_range(term)) else { return };
+    let end = range.end;
+    if term.grid()[end].c == ':' && end.column > 0 && range.start < end {
+        let mut word = Selection::new(SelectionType::Simple, range.start, Side::Left);
+        word.update(Point::new(end.line, end.column - 1), Side::Right);
+        term.selection = Some(word);
+    }
+}
+
+/// Which way to scroll while selecting, with the pointer at this height: 1 is back in time.
+/// `edge` is how much space there is around the text.
+fn drag_scroll(y: f64, height: f64, edge: f64) -> i32 {
+    let near = (edge / 2.0).max(1.0);
+    if y < near { 1 } else if y >= height - near { -1 } else { 0 }
 }
 
 /// The edge of a window this size that the pointer is on.
@@ -1132,7 +1233,14 @@ impl ApplicationHandler<AppEvent> for Quill {
                 }
                 self.dirty = true;
             }
-            WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
+            WindowEvent::ModifiersChanged(mods) => {
+                self.mods = mods.state();
+                self.point();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.hovering = false;
+                self.point();
+            }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.on_key(event),
             WindowEvent::MouseInput { state, button, .. } => self.on_button(state, button),
             WindowEvent::CursorMoved { position, .. } => self.on_move(position),
@@ -1155,6 +1263,9 @@ impl ApplicationHandler<AppEvent> for Quill {
         if self.save_at.is_some_and(|t| t <= now) {
             self.save();
         }
+        if self.drag_at.is_some_and(|t| t <= now) {
+            self.scroll_selection(now);
+        }
         if self.wake.is_some_and(|t| t <= now) {
             self.dirty = true;
         }
@@ -1164,7 +1275,7 @@ impl ApplicationHandler<AppEvent> for Quill {
         }
         let wake = if self.dirty { Some(next) } else { self.wake };
         let menu = self.draw_menu(now);
-        match [wake, menu, self.save_at, self.places_at].into_iter().flatten().min() {
+        match [wake, menu, self.save_at, self.places_at, self.drag_at].into_iter().flatten().min() {
             Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
             None => el.set_control_flow(ControlFlow::Wait),
         }
@@ -1178,6 +1289,35 @@ impl ApplicationHandler<AppEvent> for Quill {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::test::TermSize;
+    use alacritty_terminal::vte::ansi::Processor;
+
+    #[test]
+    fn double_clicking_takes_whole_addresses() {
+        for (text, col, wanted) in [
+            ("see https://a.b/c?d=e x", 12, "https://a.b/c?d=e"),
+            ("a.c:12:3: error: bad", 1, "a.c:12:3"),
+            ("a.c:12:3: error: bad", 12, "error"),
+            ("a : b", 2, ":"),
+            (": b", 0, ":"),
+            ("say \"hello\" (there)", 6, "hello"),
+        ] {
+            let mut term = Term::new(term_config(&Settings::default()), &TermSize::new(40, 3), VoidListener);
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut term, text.as_bytes());
+            term.selection = Some(Selection::new(SelectionType::Semantic, Point::new(Line(0), Column(col)), Side::Left));
+            drop_last_colon(&mut term);
+            assert_eq!(term.selection_to_string().as_deref(), Some(wanted), "{text}");
+        }
+    }
+
+    #[test]
+    fn selecting_past_the_edge_scrolls() {
+        let way = |y| drag_scroll(y, 600.0, 29.0);
+        assert_eq!([way(-50.0), way(5.0), way(20.0), way(300.0), way(580.0), way(590.0), way(900.0)], [1, 1, 0, 0, 0, -1, -1]);
+        assert_eq!([drag_scroll(0.0, 600.0, 0.0), drag_scroll(599.0, 600.0, 0.0), drag_scroll(5.0, 600.0, 0.0)], [1, -1, 0]);
+    }
 
     #[test]
     fn merging_covers_everything_once() {

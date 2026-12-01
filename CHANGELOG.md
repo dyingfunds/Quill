@@ -2,6 +2,32 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.8] - 2026-12-01
+
+### Added
+
+- Links are underlined when pointed at, and Ctrl+click opens them. Only web, FTP and mail addresses.
+- Selecting past the top or bottom edge scrolls.
+- Choosing a theme no longer loses your own colors. They are kept as a Custom theme.
+- Searching the settings understands everyday words, such as dark, blink, zoom or transparent.
+- The settings say when a font is not installed, why something is greyed out, and when a change only shows
+  in a new window.
+
+### Fixed
+
+- Double-clicking selects all of an address or of `file.c:12`.
+- Ctrl+Backspace deletes a word.
+- Choosing a theme while another window had a different one could save a mix of the two.
+
+### Changed
+
+- Updates are now part of the About page.
+
+### Removed
+
+- The Copy, Paste, Select all and Clear buttons, and the button that reset a whole page.
+- The setting that wrote Quill's name under the feather in the opening animation.
+
 ## [0.2.7] - 2026-12-01
 
 ### Removed
@@ -66,6 +92,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.8]: https://github.com/dyingfunds/Quill/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/dyingfunds/Quill/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/dyingfunds/Quill/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/dyingfunds/Quill/compare/v0.2.4...v0.2.5

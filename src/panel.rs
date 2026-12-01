@@ -15,15 +15,10 @@ const PAPER: u32 = 0x0e0e0e;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Button {
-    Copy,
-    Paste,
-    SelectAll,
-    Clear,
     PlayOpening,
     CheckUpdates,
     InstallUpdate,
     OpenConfig,
-    ResetPage,
     ResetAll,
 }
 
@@ -38,6 +33,26 @@ pub enum Action {
     /// Nothing in particular was pressed, so the window can be dragged by it.
     Move,
 }
+
+/// The About page. A constant, so that searching can look through it too.
+const ABOUT: [Row; 16] = [
+    Row::About,
+    Row::Update,
+    Row::Set(Id::AutoCheck),
+    Row::Heading("Shortcuts"),
+    Row::Info("Right-click, Ctrl+comma", "These settings"),
+    Row::Info("Ctrl+Shift+C", "Copy"),
+    Row::Info("Ctrl+Shift+V", "Paste"),
+    Row::Info("Ctrl+click", "Open a link"),
+    Row::Info("Ctrl+Plus, Ctrl+Minus", "Text size"),
+    Row::Info("Ctrl+0", "Normal text size"),
+    Row::Info("Shift+PageUp, PageDown", "Scroll back"),
+    Row::Info("F11", "Full screen"),
+    Row::Info("Drag the top edge", "Move the window"),
+    Row::Heading("Settings"),
+    Row::Press(Button::OpenConfig, "Config file", "Open"),
+    Row::Press(Button::ResetAll, "Reset every setting", "Reset"),
+];
 
 /// Something that can be pointed at.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -117,7 +132,6 @@ pub struct Ctx<'a> {
     pub ui: &'a mut UiFont,
     pub frame: Frame,
     pub cell: (usize, usize),
-    pub has_selection: bool,
     pub update: &'a Status,
     pub repo: Option<&'a str>,
     pub now: Instant,
@@ -141,6 +155,8 @@ pub struct Panel {
     sure: bool,
     note: Option<(String, Instant)>,
     families: Vec<String>,
+    /// The chosen font, when it is not installed.
+    missing: Option<String>,
     scale: f32,
     demo: Motion,
     demo_start: Option<Instant>,
@@ -187,6 +203,7 @@ impl Panel {
             sure: false,
             note: None,
             families: vec![],
+            missing: None,
             scale: 1.0,
             demo: Motion::default(),
             demo_start: None,
@@ -221,6 +238,10 @@ impl Panel {
         self.families.is_empty()
     }
 
+    pub fn set_missing_font(&mut self, name: Option<String>) {
+        self.missing = name;
+    }
+
     pub fn set_fonts(&mut self, families: Vec<String>) {
         self.families = families;
     }
@@ -243,18 +264,34 @@ impl Panel {
     fn rows(&self) -> Vec<Row> {
         let query = self.query.trim().to_lowercase();
         let mut rows = vec![];
+        let found = |texts: &[&str]| {
+            query.split_whitespace().all(|w| texts.iter().any(|t| t.to_lowercase().contains(w)))
+        };
+        let choices = |d: &Def| match d.kind {
+            Kind::Choice(_, options) => options.join(" "),
+            _ => String::new(),
+        };
         if !query.is_empty() {
             for section in Section::ALL {
                 let hit = |d: &&Def| {
                     d.section == section
-                        && query.split_whitespace().all(|w| {
-                            [d.label, d.help, section.name(), d.key].iter().any(|t| t.to_lowercase().contains(w))
-                        })
+                        && found(&[d.label, d.help, section.name(), d.key, keywords(d.id), &choices(d)])
                 };
-                let found: Vec<_> = DEFS.iter().filter(hit).collect();
-                if !found.is_empty() {
+                let mut hits: Vec<Row> =
+                    DEFS.iter().filter(hit).map(|d| if d.id == Id::Theme { Row::Themes } else { Row::Set(d.id) }).collect();
+                // Shortcuts and buttons can be looked for too.
+                if section == Section::About {
+                    hits.extend(ABOUT.iter().filter(|row| match row {
+                        Row::Info(keys, what) => found(&[keys, what, "shortcuts keys"]),
+                        Row::Press(Button::ResetAll, label, _) => found(&[label, "default undo restore"]),
+                        Row::Press(_, label, _) => found(&[label]),
+                        Row::Update => found(&["update upgrade version install"]),
+                        _ => false,
+                    }));
+                }
+                if !hits.is_empty() {
                     rows.push(Row::Heading(section.name()));
-                    rows.extend(found.iter().map(|d| if d.id == Id::Theme { Row::Themes } else { Row::Set(d.id) }));
+                    rows.extend(hits);
                 }
             }
             if rows.is_empty() {
@@ -265,25 +302,8 @@ impl Panel {
         if matches!(self.section, Section::Cursor | Section::Trail) {
             rows.push(Row::Preview);
         }
-        if self.section == Section::Updates {
-            rows.push(Row::Update);
-        }
         if self.section == Section::About {
-            return vec![
-                Row::About,
-                Row::Heading("Shortcuts"),
-                Row::Info("Right-click, Ctrl+comma", "These settings"),
-                Row::Info("Ctrl+Shift+C", "Copy"),
-                Row::Info("Ctrl+Shift+V", "Paste"),
-                Row::Info("Ctrl+Plus, Ctrl+Minus", "Text size"),
-                Row::Info("Ctrl+0", "Normal text size"),
-                Row::Info("Shift+PageUp, PageDown", "Scroll back"),
-                Row::Info("F11", "Full screen"),
-                Row::Info("Drag the top edge", "Move the window"),
-                Row::Heading("Settings"),
-                Row::Press(Button::OpenConfig, "Config file", "Open"),
-                Row::Press(Button::ResetAll, "Reset every setting", "Reset"),
-            ];
+            return ABOUT.to_vec();
         }
         for d in DEFS.iter().filter(|d| d.section == self.section) {
             match d.id {
@@ -293,11 +313,9 @@ impl Panel {
                 id => rows.push(Row::Set(id)),
             }
         }
-        match self.section {
-            Section::Opening => rows.push(Row::Press(Button::PlayOpening, "Try it", "Play")),
-            _ => {}
+        if self.section == Section::Opening {
+            rows.push(Row::Press(Button::PlayOpening, "Try it", "Play"));
         }
-        rows.push(Row::Press(Button::ResetPage, "Reset this page", "Reset"));
         rows
     }
 
@@ -353,18 +371,7 @@ impl Panel {
         let search = Rect::new(area.x + pad + mark + u(12), area.y + (head - u(32)) / 2, x.x - u(10) - (area.x + pad + mark + u(12)), u(32));
         self.search_box(ctx, p, search);
 
-        // Copy, Paste and friends.
-        let quick = Rect::new(area.x + pad, area.y + head, area.w - 2 * pad, u(32));
-        let buttons = [(Button::Copy, "Copy"), (Button::Paste, "Paste"), (Button::SelectAll, "Select all"), (Button::Clear, "Clear")];
-        let gap = u(6);
-        let bw = (quick.w - gap * 3) / 4;
-        for (i, (b, label)) in buttons.into_iter().enumerate() {
-            let r = Rect::new(quick.x + i as i32 * (bw + gap), quick.y, bw, quick.h);
-            p.dim = b == Button::Copy && !ctx.has_selection;
-            p.button(ctx.ui, r, label, Hot::Press(b));
-            p.dim = false;
-        }
-        let top = quick.bottom() + u(12);
+        let top = area.y + head;
         p.c.fill(Rect::new(area.x, top - 1, area.w, 1), 0x2a2a2a);
 
         // Section list, or nothing when there is no room for one.
@@ -385,7 +392,7 @@ impl Panel {
                 let color = if on { PAPER } else { INK };
                 let a = if on { 255 } else { p.bright(Hot::Tab(section)) };
                 p.text(ctx.ui, section.name(), r.x + u(10), p.middle(r, u(13)), u(13), on, color, a);
-                if section == Section::Updates && matches!(ctx.update, Status::Available(_)) {
+                if section == Section::About && matches!(ctx.update, Status::Available(_)) {
                     let c = if on { PAPER } else { INK };
                     p.c.dot((r.right() - u(12)) as f32, (r.y + r.h / 2) as f32, u(4) as f32, c, 1.0, Mix::Over);
                 }
@@ -568,8 +575,6 @@ impl Panel {
                 y + size + u(80)
             }
             Row::Update => {
-                let version = concat!("Quill ", env!("CARGO_PKG_VERSION"));
-                p.text(ctx.ui, version, col.x, y + u(20), u(17), true, INK, 255);
                 let (text, button) = match (ctx.update, ctx.repo) {
                     (Status::Installed(v), _) => (format!("Version {v} is installed. Close Quill and open it again to use it."), None),
                     (Status::Installing(v), _) => (format!("Downloading version {v}..."), None),
@@ -580,7 +585,7 @@ impl Panel {
                     (Status::Failed(e), _) => (e.clone(), Some(("Try again", Button::CheckUpdates))),
                     (Status::Idle, Some(repo)) => (format!("Updates come from github.com/{repo}."), Some(("Check now", Button::CheckUpdates))),
                 };
-                let mut y = y + u(26);
+                let mut y = y - u(4);
                 for line in ctx.ui.wrap(&text, u(12) as f32, col.w) {
                     y += u(17);
                     let line = ctx.ui.fit(&line, u(12) as f32, false, col.w);
@@ -596,7 +601,6 @@ impl Panel {
             Row::Press(b, label, action) => {
                 let action = if b == Button::ResetAll && self.sure { "Click again to reset" } else { action };
                 p.dim = match b {
-                    Button::ResetPage => !DEFS.iter().any(|d| d.section == self.section && ctx.s.modified(d.id)),
                     Button::PlayOpening => !ctx.s.on(Id::Splash),
                     _ => false,
                 };
@@ -610,17 +614,13 @@ impl Panel {
             }
             Row::Themes => {
                 p.text(ctx.ui, "Theme", col.x, y + u(14), u(13), false, INK, 255);
-                let custom = ctx.s.int(Id::Theme) == CUSTOM_THEME;
-                if custom {
-                    let w = ctx.ui.width("Custom", u(12) as f32, false);
-                    p.text(ctx.ui, "Custom", col.right() - w, y + u(14), u(12), false, INK, 150);
-                }
+                let themes: Vec<[u32; 22]> = THEMES.into_iter().chain(ctx.s.custom()).collect();
                 let Kind::Choice(_, names) = def(Id::Theme).kind else { return y };
                 let gap = u(8);
                 let cols = if col.w >= u(300) { 4 } else { 3 };
                 let w = (col.w - gap * (cols - 1)) / cols;
                 let (h, step) = (u(44), u(66));
-                for (i, theme) in THEMES.iter().enumerate() {
+                for (i, theme) in themes.iter().enumerate() {
                     let r = Rect::new(col.x + (i as i32 % cols) * (w + gap), y + u(24) + (i as i32 / cols) * step, w, h);
                     p.item(Rect::new(r.x, r.y, w, step - u(4)), Hot::Theme(i));
                     let on = ctx.s.int(Id::Theme) == i as i32;
@@ -638,7 +638,7 @@ impl Panel {
                     p.ring(r, Hot::Theme(i), u(6));
                     p.text(ctx.ui, names[i], r.x + 1, r.bottom() + u(13), u(11), on, INK, if on || lit { 255 } else { 160 });
                 }
-                let lines = (THEMES.len() as i32 + cols - 1) / cols;
+                let lines = (themes.len() as i32 + cols - 1) / cols;
                 y + u(24) + lines * step + u(8)
             }
             Row::Palette => {
@@ -701,6 +701,13 @@ impl Panel {
         for line in ctx.ui.wrap(d.help, u(11) as f32, room) {
             below += u(14);
             p.text(ctx.ui, &line, col.x, below, u(11), false, INK, if p.dim { 70 } else { 140 });
+        }
+        // Why it cannot be used.
+        if let Some(needs) = d.needs.filter(|_| p.dim) {
+            for line in ctx.ui.wrap(&format!("Turn on {} to change this.", def(needs).label), u(11) as f32, room) {
+                below += u(14);
+                p.text(ctx.ui, &line, col.x, below, u(11), false, INK, 140);
+            }
         }
         let end = match d.kind {
             Kind::Toggle(_) => {
@@ -783,7 +790,14 @@ impl Panel {
                 if self.drop.as_ref().is_some_and(|d| d.id == id) {
                     *anchor = Some(r);
                 }
-                r.bottom()
+                let mut end = r.bottom();
+                if self.missing.as_deref() == Some(ctx.s.text(id)) {
+                    for line in ctx.ui.wrap("This font is not installed, so another is shown instead.", u(11) as f32, col.w) {
+                        end += u(16);
+                        p.text(ctx.ui, &line, col.x, end, u(11), false, INK, 190);
+                    }
+                }
+                end
             }
             Kind::Color(_) => {
                 let r = Rect::new(col.right() - u(100), y - u(2), u(100), u(26));
@@ -1103,16 +1117,6 @@ impl Panel {
                 self.picker = None;
                 self.demo = Motion::default();
                 self.demo_start = None;
-            }
-            Hot::Press(Button::ResetPage) => {
-                let mut all = vec![];
-                if self.section == Section::Look {
-                    all.extend(s.set(Id::Theme, default_value(Id::Theme)));
-                }
-                for d in DEFS.iter().filter(|d| d.section == self.section && d.id != Id::Theme) {
-                    all.extend(s.reset(d.id));
-                }
-                return changed(all);
             }
             Hot::Press(Button::ResetAll) => {
                 if !self.sure {
@@ -1580,7 +1584,7 @@ mod tests {
         }
         fn with<T>(&mut self, f: impl FnOnce(&mut Panel, &mut Ctx, &mut Settings) -> T) -> T {
             let shown = self.s.clone();
-            let mut ctx = Ctx { s: &shown, ui: &mut self.ui, frame: self.frame, cell: (10, 20), has_selection: true, update: &self.update, repo: Some("me/quill"), now: self.now };
+            let mut ctx = Ctx { s: &shown, ui: &mut self.ui, frame: self.frame, cell: (10, 20), update: &self.update, repo: Some("me/quill"), now: self.now };
             f(&mut self.panel, &mut ctx, &mut self.s)
         }
         fn items(&mut self) -> Vec<Item> {
@@ -1787,6 +1791,63 @@ mod tests {
     }
 
     #[test]
+    fn everyday_words_find_things() {
+        let mut b = Bench::new(1088, 605);
+        for (word, wanted) in [
+            ("dark", Row::Themes), ("light", Row::Themes), ("colour", Row::Themes), ("amber", Row::Themes),
+            ("blink", Row::Set(Id::Blink)), ("zoom", Row::Set(Id::FontSize)), ("transparent", Row::Set(Id::Opacity)),
+            ("see through", Row::Set(Id::Opacity)), ("history", Row::Set(Id::Scrollback)), ("sound", Row::Set(Id::Bell)),
+            ("flash", Row::Set(Id::Bell)), ("mouse", Row::Set(Id::ScrollSpeed)), ("speed", Row::Set(Id::GlideSpeed)),
+            ("animation", Row::Set(Id::Splash)), ("motion", Row::Set(Id::Glide)), ("motion", Row::Set(Id::Trail)),
+            ("motion", Row::Set(Id::Blink)), ("motion", Row::Set(Id::Splash)), ("update", Row::Set(Id::AutoCheck)),
+            ("update", Row::Update), ("reset", Row::Press(Button::ResetAll, "Reset every setting", "Reset")),
+            ("copy", Row::Info("Ctrl+Shift+C", "Copy")), ("link", Row::Info("Ctrl+click", "Open a link")),
+            ("shortcut", Row::Info("F11", "Full screen")), ("beam", Row::Set(Id::CursorShape)),
+        ] {
+            b.panel.query = word.into();
+            assert!(b.panel.rows().contains(&wanted), "{word}");
+            b.draw();
+        }
+    }
+
+    #[test]
+    fn the_custom_theme_has_a_card() {
+        let mut b = Bench::new(1088, 605);
+        let shown = |b: &mut Bench| b.items().iter().any(|i| i.hot == Hot::Theme(CUSTOM_THEME as usize));
+        assert!(!shown(&mut b), "not until there is one");
+        b.s.set(Id::Background, Value::Color(0x203040));
+        assert!(shown(&mut b));
+        b.click(Hot::Theme(1));
+        b.draw();
+        b.click(Hot::Theme(CUSTOM_THEME as usize));
+        assert_eq!(b.s.color(Id::Background), 0x203040);
+    }
+
+    #[test]
+    fn a_missing_font_is_mentioned() {
+        let mut b = Bench::new(1088, 605);
+        b.click(Hot::Tab(Section::Text));
+        let y = |b: &mut Bench| b.find(Hot::Slider(Id::FontSize)).y;
+        let before = y(&mut b);
+        b.panel.set_missing_font(Some("Gone".into()));
+        assert_eq!(y(&mut b), before, "another font is chosen");
+        b.s.set(Id::Font, Value::Str("Gone".into()));
+        assert!(y(&mut b) > before);
+        b.draw();
+    }
+
+    #[test]
+    fn greyed_out_settings_say_why() {
+        let mut b = Bench::new(1088, 605);
+        b.click(Hot::Tab(Section::Opening));
+        let height = |b: &mut Bench| { b.items(); b.panel.content };
+        let before = height(&mut b);
+        b.s.set(Id::Splash, Value::Bool(false));
+        assert!(height(&mut b) > before);
+        b.draw();
+    }
+
+    #[test]
     fn every_setting_can_be_found_by_its_name() {
         let mut b = Bench::new(1088, 605);
         for d in DEFS {
@@ -1853,16 +1914,6 @@ mod tests {
         for d in DEFS {
             assert_eq!(*b.s.value(d.id), default_value(d.id), "{}", d.key);
         }
-    }
-
-    #[test]
-    fn reset_page_only_touches_its_page() {
-        let mut b = Bench::new(1088, 605);
-        b.s.set(Id::FontSize, Value::Int(30));
-        b.s.set(Id::Background, Value::Color(0x123456));
-        b.click(Hot::Tab(Section::Look));
-        b.click(Hot::Press(Button::ResetPage));
-        assert_eq!((b.s.int(Id::FontSize), b.s.color(Id::Background)), (30, 0x000000));
     }
 
     #[test]
@@ -1933,7 +1984,7 @@ mod tests {
     fn updates_page_in_every_state() {
         for (w, h) in [(600, 680), (340, 280)] {
             let mut b = Bench::new(w, h);
-            b.click(Hot::Tab(Section::Updates));
+            b.click(Hot::Tab(Section::About));
             let v = || "9.9.9".to_string();
             for (status, button) in [
                 (Status::Idle, Some(Button::CheckUpdates)),

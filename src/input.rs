@@ -29,7 +29,7 @@ pub fn encode_key(key: &Key, text: Option<&str>, mods: ModifiersState, mode: Ter
     if let Key::Named(named) = key {
         match named {
             NamedKey::Enter => return esc(b"\r"),
-            NamedKey::Backspace => return esc(if ctrl { b"\x08" } else { b"\x7f" }),
+            NamedKey::Backspace => return esc(if ctrl { b"\x17" } else { b"\x7f" }),
             NamedKey::Tab if shift => return Some(b"\x1b[Z".to_vec()),
             NamedKey::Tab => return esc(b"\t"),
             NamedKey::Escape => return esc(b"\x1b"),
@@ -95,6 +95,14 @@ pub fn encode_mouse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_backspace_deletes_a_word() {
+        let back = |mods| encode_key(&Key::Named(NamedKey::Backspace), None, mods, TermMode::empty());
+        assert_eq!(back(ModifiersState::empty()), Some(b"\x7f".to_vec()));
+        assert_eq!(back(ModifiersState::CONTROL), Some(b"\x17".to_vec()));
+        assert_eq!(back(ModifiersState::ALT), Some(b"\x1b\x7f".to_vec()));
+    }
     const NONE: ModifiersState = ModifiersState::empty();
 
     fn named(k: NamedKey, m: ModifiersState, mode: TermMode) -> Vec<u8> {

@@ -2,7 +2,6 @@
 
 use crate::canvas::{blend, part, smooth, Canvas, Mix, Rect};
 use crate::cursor::{Look, Trail};
-use crate::font::UiFont;
 use crate::logo;
 use crate::render::Frame;
 use crate::settings::{Id, Settings};
@@ -34,7 +33,7 @@ impl Splash {
     /// it drew in, or nothing when the animation has ended.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
-        &mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut Option<UiFont>,
+        &mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings,
         nib: Option<(f32, f32)>, changed: &[Rect], now: Instant,
     ) -> Option<Rect> {
         let t = self.progress(s, now);
@@ -42,23 +41,23 @@ impl Splash {
             return None;
         }
         Some(canvas.clipped(frame.inside(), |canvas| match s.int(Id::SplashStyle) {
-            0 => self.quill(canvas, base, frame, s, ui, nib, changed, t, now),
+            0 => self.quill(canvas, base, frame, s, nib, changed, t, now),
             style => {
                 self.hidden = None;
-                if style == 1 { self.slice(canvas, base, frame, s, ui, t) } else { fade(canvas, base, frame, s, ui, t) }
+                if style == 1 { self.slice(canvas, base, frame, s, t) } else { fade(canvas, base, frame, s, t) }
                 frame.inside()
             }
         }))
     }
 
-    /// The feather is drawn, writes its name, then flies down and becomes the cursor.
+    /// The feather is drawn, then flies down and becomes the cursor.
     #[allow(clippy::too_many_arguments)]
     fn quill(
-        &mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut Option<UiFont>,
+        &mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings,
         nib: Option<(f32, f32)>, changed: &[Rect], t: f32, now: Instant,
     ) -> Rect {
         let seen = smooth(part(t, 0.84, 1.0));
-        let little = seen == 0.0 && self.hidden == Some(*frame) && !s.on(Id::SplashName);
+        let little = seen == 0.0 && self.hidden == Some(*frame);
         if little {
             for r in changed {
                 canvas.fill(*r, s.color(Id::Background));
@@ -72,10 +71,6 @@ impl Splash {
         let ink = s.color(Id::Foreground);
         let fly = smooth(part(t, 0.66, 0.92));
         let gone = 1.0 - part(t, 0.92, 1.0);
-        if s.on(Id::SplashName) {
-            let out = 1.0 - part(t, 0.64, 0.74);
-            name(canvas, &l, ui, ink, |i, n| smooth(part(t, 0.36 + 0.14 * i / n, 0.46 + 0.14 * i / n)) * out);
-        }
         if fly <= 0.0 {
             let shaft = smooth(part(t, 0.0, 0.26));
             let vanes = smooth(part(t, 0.16, 0.46));
@@ -101,7 +96,7 @@ impl Splash {
     }
 
     /// A blade cuts the cover in two and the halves slide apart.
-    fn slice(&mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut Option<UiFont>, t: f32) {
+    fn slice(&mut self, canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, t: f32) {
         let l = Layout::new(frame, s);
         let (bg, ink) = (s.color(Id::Background), s.color(Id::Foreground));
         let cut = smooth(part(t, 0.5, 0.6));
@@ -111,17 +106,11 @@ impl Splash {
             canvas.fill(canvas.clip, bg);
             let appear = smooth(part(t, 0.0, 0.28));
             logo::draw(canvas, logo::centered(l.x, l.y + (1.0 - appear) * 14.0, l.size), ink, appear);
-            if s.on(Id::SplashName) {
-                name(canvas, &l, ui, ink, |i, n| smooth(part(t, 0.14 + 0.1 * i / n, 0.26 + 0.1 * i / n)));
-            }
         } else {
             if self.cover_for != Some((*frame, bg)) {
                 self.cover = vec![bg; frame.w * frame.h];
                 let mut cover = Canvas::new(&mut self.cover, frame.w, frame.h);
                 logo::draw(&mut cover, logo::centered(l.x, l.y, l.size), ink, 1.0);
-                if s.on(Id::SplashName) {
-                    name(&mut cover, &l, ui, ink, |_, _| 1.0);
-                }
                 self.cover_for = Some((*frame, bg));
             }
             let (w, h) = (frame.w as f32, frame.h as f32);
@@ -166,15 +155,12 @@ impl Splash {
     }
 }
 
-fn fade(canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, ui: &mut Option<UiFont>, t: f32) {
+fn fade(canvas: &mut Canvas, base: &[u32], frame: &Frame, s: &Settings, t: f32) {
     reveal(canvas, base, s, smooth(part(t, 0.72, 1.0)));
     let l = Layout::new(frame, s);
     let ink = s.color(Id::Foreground);
     let a = smooth(part(t, 0.0, 0.3)) * (1.0 - smooth(part(t, 0.68, 0.9)));
     logo::draw(canvas, logo::centered(l.x, l.y, l.size), ink, a);
-    if s.on(Id::SplashName) {
-        name(canvas, &l, ui, ink, |_, _| a);
-    }
 }
 
 /// Background color, turning into the terminal as `k` goes from 0 to 1.
@@ -193,8 +179,6 @@ struct Layout {
     x: f32,
     y: f32,
     size: f32,
-    text_px: f32,
-    text_y: f32,
 }
 
 impl Layout {
@@ -202,27 +186,7 @@ impl Layout {
         let small = frame.w.min(frame.h) as f32;
         let size = (small * 0.3).clamp(40.0, 260.0) * s.frac(Id::SplashSize);
         let size = size.min(small * 0.7).max(8.0);
-        let text_px = (size * 0.16).max(9.0);
-        let named = s.on(Id::SplashName);
-        let y = frame.h as f32 / 2.0 - if named { text_px * 0.9 } else { 0.0 };
-        Layout { x: frame.w as f32 / 2.0, y, size, text_px, text_y: y + size / 2.0 + text_px * 1.3 }
-    }
-}
-
-/// Writes the name letter by letter. `alpha(i, n)` is how visible letter i of n is.
-fn name(canvas: &mut Canvas, l: &Layout, ui: &mut Option<UiFont>, ink: u32, alpha: impl Fn(f32, f32) -> f32) {
-    // Finding the font takes a moment, so it is left until it is needed.
-    let ui = ui.get_or_insert_with(UiFont::new);
-    let letters = ["q", "u", "i", "l", "l"];
-    let gap = (l.text_px * 0.42) as i32;
-    let widths = letters.map(|c| ui.width(c, l.text_px, false));
-    let total: i32 = widths.iter().sum::<i32>() + gap * 4;
-    let mut x = l.x as i32 - total / 2;
-    for (i, (c, w)) in letters.iter().zip(widths).enumerate() {
-        let a = alpha(i as f32, letters.len() as f32).clamp(0.0, 1.0);
-        let rise = ((1.0 - a) * l.text_px * 0.25) as i32;
-        ui.draw(canvas, c, x, l.text_y as i32 + rise, l.text_px, false, ink, (a * 255.0) as u32);
-        x += w + gap;
+        Layout { x: frame.w as f32 / 2.0, y: frame.h as f32 / 2.0, size }
     }
 }
 
@@ -233,13 +197,11 @@ mod tests {
 
     #[test]
     fn every_style_at_every_size_ends_on_time_and_respects_the_border() {
-        let mut ui = None;
         for style in 0..3 {
             for (w, h) in [(400, 240), (120, 40), (30, 300), (3, 3)] {
                 let mut s = Settings::default();
                 s.set(Id::SplashStyle, Value::Int(style));
                 s.set(Id::SplashTime, Value::Int(1500));
-                s.set(Id::SplashName, Value::Bool(true));
                 s.set(Id::SplashSize, Value::Int(100));
                 let frame = Frame { w, h, border: 2, padding: 10 };
                 let base = vec![0x123456; w * h];
@@ -248,7 +210,7 @@ mod tests {
                 for ms in (0..1500).step_by(50) {
                     let mut buf = vec![0xabcdef; w * h];
                     let now = start + Duration::from_millis(ms);
-                    assert!(splash.draw(&mut Canvas::new(&mut buf, w, h), &base, &frame, &s, &mut ui, Some((12.0, 30.0)), &[], now).is_some());
+                    assert!(splash.draw(&mut Canvas::new(&mut buf, w, h), &base, &frame, &s, Some((12.0, 30.0)), &[frame.inside()], now).is_some());
                     let inside = frame.inside();
                     for (i, p) in buf.iter().enumerate() {
                         let within = inside.contains((i % w) as i32, (i / w) as i32);
@@ -257,14 +219,13 @@ mod tests {
                     }
                 }
                 let mut buf = vec![0; w * h];
-                assert!(splash.draw(&mut Canvas::new(&mut buf, w, h), &base, &frame, &s, &mut ui, None, &[], start + Duration::from_millis(1500)).is_none());
+                assert!(splash.draw(&mut Canvas::new(&mut buf, w, h), &base, &frame, &s, None, &[], start + Duration::from_millis(1500)).is_none());
             }
         }
     }
 
     #[test]
     fn drawing_only_what_changed_looks_the_same() {
-        let mut ui = None;
         let s = Settings::default();
         let frame = Frame { w: 400, h: 240, border: 2, padding: 10 };
         let base = vec![0x123456; 400 * 240];
@@ -288,8 +249,8 @@ mod tests {
             partial.trail = copy();
             partial.start = Some(start);
             partial.hidden = drawn.map(|_| frame);
-            whole.draw(&mut Canvas::new(&mut fresh, 400, 240), &base, &frame, &s, &mut ui, Some((12.0, 30.0)), &[], now);
-            drawn = partial.draw(&mut Canvas::new(&mut kept, 400, 240), &base, &frame, &s, &mut ui, Some((12.0, 30.0)), &changed, now);
+            whole.draw(&mut Canvas::new(&mut fresh, 400, 240), &base, &frame, &s, Some((12.0, 30.0)), &[], now);
+            drawn = partial.draw(&mut Canvas::new(&mut kept, 400, 240), &base, &frame, &s, Some((12.0, 30.0)), &changed, now);
             small += drawn.is_some_and(|r| r.w < 300) as i32;
             let inside = frame.inside();
             for y in inside.y..inside.bottom() {
@@ -299,6 +260,6 @@ mod tests {
                 }
             }
         }
-        assert!(small > 20 && ui.is_none());
+        assert!(small > 20);
     }
 }

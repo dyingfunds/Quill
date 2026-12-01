@@ -52,6 +52,7 @@ Then open Quill from your app menu. `./install.sh --uninstall` removes it again.
 | Right-click, or `Ctrl+,` | Settings |
 | `Ctrl+Shift+C`, `Ctrl+Shift+V` | Copy, paste |
 | Double-click, triple-click | Select a word, a line |
+| `Ctrl+click` | Open a link |
 | Middle-click | Paste the last selection |
 | `Ctrl` with `+`, `-`, `0` | Text size |
 | Wheel, `Shift+PageUp`, `Shift+PageDown` | Scroll back |
@@ -68,7 +69,7 @@ Settings live in `~/.config/quill/config.toml`, which you can also edit by hand.
 - Input methods (for typing Chinese, Japanese or Korean) are not supported yet. Displaying them is.
 - The prompt is only hidden in fish and bash. Other shells keep theirs.
 - Quill collects nothing about you. It goes online for one thing: once a day it asks GitHub for the
-  newest version number. Turn that off under Settings, Updates. Updating needs `curl`.
+  newest version number. Turn that off under Settings, About. Updating needs `curl`.
 
 ## Releasing a new version
 

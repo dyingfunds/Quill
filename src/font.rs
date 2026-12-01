@@ -61,6 +61,16 @@ fn load_style(family: &str, style: usize) -> Option<Font> {
         .filter(|f| f.charmap().map('a') != 0)
 }
 
+/// Whether a font by this name is here. If not, another is shown in its place.
+pub fn installed(family: &str) -> bool {
+    if matches!(family, "monospace" | "mono" | "sans-serif" | "serif") {
+        return true;
+    }
+    // Without fontconfig there is no telling, so nothing is said.
+    let out = Command::new("fc-list").args([&escape(family), "family"]).output();
+    out.map_or(true, |o| !o.status.success() || !o.stdout.is_empty())
+}
+
 /// Monospace fonts Quill can draw.
 pub fn families() -> Vec<String> {
     let out = Command::new("fc-list")

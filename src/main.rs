@@ -5,6 +5,7 @@ mod canvas;
 mod cursor;
 mod font;
 mod input;
+mod link;
 mod logo;
 mod panel;
 mod place;

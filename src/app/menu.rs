@@ -30,6 +30,8 @@ impl Quill {
             menu.window.focus_window();
             return;
         }
+        let name = self.settings.text(Id::Font);
+        self.panel.set_missing_font((!font::installed(name)).then(|| name.to_string()));
         if self.panel.needs_fonts() {
             self.panel.set_fonts(font::families());
         }
@@ -98,10 +100,9 @@ impl Quill {
         let frame = self.menu.as_ref()?.frame();
         let shown = self.settings.clone();
         let cell = self.cell_size();
-        let has_selection = self.has_selection();
         let ui = self.ui.get_or_insert_with(UiFont::new);
         let repo = update::repository();
-        let mut ctx = panel::Ctx { s: &shown, ui, frame, cell, has_selection, update: &self.update, repo: repo.as_deref(), now: Instant::now() };
+        let mut ctx = panel::Ctx { s: &shown, ui, frame, cell, update: &self.update, repo: repo.as_deref(), now: Instant::now() };
         Some(f(&mut self.panel, &mut ctx, &mut self.settings))
     }
 

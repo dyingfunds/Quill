@@ -12,12 +12,11 @@ pub enum Section {
     Opening,
     Window,
     Terminal,
-    Updates,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 8] = [
         Section::Look,
         Section::Text,
         Section::Cursor,
@@ -25,7 +24,6 @@ impl Section {
         Section::Opening,
         Section::Window,
         Section::Terminal,
-        Section::Updates,
         Section::About,
     ];
 
@@ -38,7 +36,6 @@ impl Section {
             Section::Opening => "Opening",
             Section::Window => "Window",
             Section::Terminal => "Terminal",
-            Section::Updates => "Updates",
             Section::About => "About",
         }
     }
@@ -68,10 +65,10 @@ pub struct Def {
 }
 
 /// Settings that older versions had. Config files may still mention them.
-const REMOVED: [&str; 14] = [
+const REMOVED: [&str; 15] = [
     "menu_animation", "bold_is_bright", "letter_spacing", "sharp_text", "bold", "italic",
     "cursor_flash_speed", "cursor_solid_while_typing", "programs_set_cursor", "start_width", "start_height",
-    "always_on_top", "programs_get_right_click", "repository",
+    "always_on_top", "programs_get_right_click", "repository", "opening_name",
 ];
 
 macro_rules! settings {
@@ -143,7 +140,6 @@ settings! {
     Splash "opening" Opening "Opening animation" "Press any key to skip it." Toggle(true)
     SplashStyle "opening_style" Opening "Style" "" Choice(0, &["Quill", "Slice", "Fade"]) ; Splash
     SplashTime "opening_time" Opening "Length" "" Slider(1000, 400, 4000, 100, " ms") ; Splash
-    SplashName "opening_name" Opening "Show the name" "Writes \"quill\" under the feather." Toggle(false) ; Splash
     SplashSize "opening_logo_size" Opening "Feather size" "" Slider(40, 40, 200, 10, "%") ; Splash
 
     Padding "padding" Window "Padding" "Space around the text." Slider(28, 0, 120, 2, " px")
@@ -164,7 +160,7 @@ settings! {
     MiddlePaste "middle_click_paste" Terminal "Middle-click paste" "" Toggle(true)
     Bell "bell" Terminal "Bell" "" Choice(1, &["Off", "Flash border"])
 
-    AutoCheck "check_for_updates" Updates "Check once a day" "Asks GitHub for the newest version number when Quill opens. Nothing is installed until you say so." Toggle(true)
+    AutoCheck "check_for_updates" About "Check for updates" "Once a day, asks GitHub for the newest version number. Nothing is installed until you say so." Toggle(true)
 }
 
 /// The colors a theme sets, in the same order as `Theme::colors`.
@@ -218,10 +214,61 @@ pub enum Value {
 #[derive(Clone)]
 pub struct Settings {
     values: Vec<Value>,
+    /// The last colors that were not a theme's, kept while a theme is chosen.
+    custom: Option<[u32; 22]>,
 }
 
 pub fn def(id: Id) -> &'static Def {
     &DEFS[id as usize]
+}
+
+/// Settings that a window already open does not pick up.
+pub fn for_new_windows(id: Id) -> bool {
+    matches!(id, Id::Prompt | Id::Greeting | Id::Shell | Id::StartDir)
+}
+
+/// Other words people look for a setting by.
+pub fn keywords(id: Id) -> &'static str {
+    match id {
+        Id::Theme => "dark light color colour scheme mode look appearance",
+        Id::Background | Id::Foreground | Id::Selection | Id::Border | Id::CursorColor | Id::TrailColor => "colour",
+        Id::Saturation => "colour saturation grey gray monochrome black white",
+        Id::Font => "typeface family",
+        Id::FontSize => "zoom bigger smaller large text scale",
+        Id::LineHeight => "spacing",
+        Id::FontWeight => "bold heavy weight",
+        Id::CursorShape => "caret bar line style",
+        Id::CursorSize => "caret width",
+        Id::Blink => "blink blinking caret motion animation",
+        Id::Glide => "smooth motion animation move",
+        Id::GlideSpeed => "speed smooth motion animation",
+        Id::Hollow => "inactive focus",
+        Id::Trail => "motion animation effect slash",
+        Id::TrailLength => "duration speed",
+        Id::TrailOpacity => "opacity alpha",
+        Id::Sparks => "particles motion animation",
+        Id::Splash => "startup intro start motion animation feather logo",
+        Id::SplashStyle => "animation intro",
+        Id::SplashTime => "speed duration",
+        Id::Padding => "margin spacing gap",
+        Id::BorderWidth => "outline frame edge thickness",
+        Id::Opacity => "transparent transparency see through translucent alpha",
+        Id::Remember => "position",
+        Id::TitleBar => "decorations frame buttons",
+        Id::MenuScale => "zoom bigger settings scale",
+        Id::Fps => "fps performance speed smooth battery motion",
+        Id::Prompt => "ps1 path",
+        Id::Greeting => "welcome message",
+        Id::Shell => "bash fish zsh program",
+        Id::StartDir => "directory path working home",
+        Id::Scrollback => "history lines buffer",
+        Id::ScrollSpeed => "mouse wheel",
+        Id::CopyOnSelect => "clipboard mouse",
+        Id::MiddlePaste => "mouse clipboard",
+        Id::Bell => "sound beep alert notification flash",
+        Id::AutoCheck => "upgrade version new internet network privacy",
+        _ => "",
+    }
 }
 
 pub fn default_value(id: Id) -> Value {
@@ -236,7 +283,7 @@ pub fn default_value(id: Id) -> Value {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { values: DEFS.iter().map(|d| default_value(d.id)).collect() }
+        Settings { values: DEFS.iter().map(|d| default_value(d.id)).collect(), custom: None }
     }
 }
 
@@ -284,9 +331,13 @@ impl Settings {
             _ => return vec![],
         };
         let mut changed = vec![];
+        if id == Id::Theme && self.int(Id::Theme) == CUSTOM_THEME && value != Value::Int(CUSTOM_THEME) {
+            self.custom = Some(THEME_IDS.map(|id| self.color(id)));
+        }
         self.put(id, value, &mut changed);
         if id == Id::Theme {
-            if let Some(colors) = THEMES.get(self.int(Id::Theme) as usize) {
+            let colors = THEMES.get(self.int(Id::Theme) as usize).copied().or(self.custom);
+            if let Some(colors) = &colors {
                 for (id, color) in THEME_IDS.into_iter().zip(colors) {
                     self.put(id, Value::Color(*color), &mut changed);
                 }
@@ -303,6 +354,11 @@ impl Settings {
             self.values[id as usize] = value;
             changed.push(id);
         }
+    }
+
+    /// The colors to show for the Custom theme, if there are any.
+    pub fn custom(&self) -> Option<[u32; 22]> {
+        if self.int(Id::Theme) == CUSTOM_THEME { Some(THEME_IDS.map(|id| self.color(id))) } else { self.custom }
     }
 
     fn matching_theme(&self) -> i32 {
@@ -345,6 +401,13 @@ impl Settings {
             };
             let key = key.trim();
             if REMOVED.contains(&key) {
+                continue;
+            }
+            if key == "custom_colors" {
+                match parse_custom(raw.trim()) {
+                    Some(c) => s.custom = Some(c),
+                    None => problems.push(format!("line {}: bad value for \"{key}\"", n + 1)),
+                }
                 continue;
             }
             let Some(def) = DEFS.iter().find(|d| d.key == key) else {
@@ -390,6 +453,12 @@ impl Settings {
                 };
                 out += &format!("{} = {value}\n", d.key);
             }
+            if section == Section::Look && self.int(Id::Theme) != CUSTOM_THEME {
+                if let Some(c) = self.custom {
+                    let list: Vec<String> = c.iter().map(|c| format!("#{c:06x}")).collect();
+                    out += &format!("# What choosing Custom goes back to.\ncustom_colors = {}\n", quote(&list.join(" ")));
+                }
+            }
         }
         out
     }
@@ -414,6 +483,13 @@ impl Settings {
         for id in changed {
             on_disk.values[*id as usize] = self.values[*id as usize].clone();
         }
+        if changed.contains(&Id::Theme) {
+            on_disk.custom = self.custom.or(on_disk.custom);
+            // A theme is all of its colors, not just those that this window saw change.
+            for id in THEME_IDS {
+                on_disk.values[id as usize] = self.values[id as usize].clone();
+            }
+        }
         on_disk.values[Id::Theme as usize] = Value::Int(on_disk.matching_theme());
         // Follow a symlink, so a config kept in a dotfiles folder stays a link.
         let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -426,6 +502,13 @@ impl Settings {
             let _ = fs::remove_file(&temp);
         })
     }
+}
+
+/// The 22 colors of a theme, in `THEME_IDS` order.
+fn parse_custom(raw: &str) -> Option<[u32; 22]> {
+    let Value::Str(text) = parse_value(&Kind::Text("", ""), raw)? else { return None };
+    let colors: Option<Vec<u32>> = text.split_whitespace().map(parse_color).collect();
+    colors?.try_into().ok()
 }
 
 fn quote(s: &str) -> String {
@@ -567,6 +650,49 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(s.int(Id::FontSize), 20);
         assert!(REMOVED.iter().all(|key| DEFS.iter().all(|d| d.key != *key)));
+    }
+
+    #[test]
+    fn custom_colors_survive_trying_a_theme() {
+        let mut s = Settings::default();
+        assert_eq!(s.custom(), None);
+        s.set(Id::Background, Value::Color(0x203040));
+        s.set(Id::Ansi3, Value::Color(0x445566));
+        s.set(Id::Theme, Value::Int(5));
+        s.set(Id::Theme, Value::Int(1));
+        assert_eq!(s.color(Id::Background), 0xffffff);
+        let (t, problems) = Settings::parse(&s.write());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(t.values == s.values && t.custom == s.custom);
+        s = t;
+        let changed = s.set(Id::Theme, Value::Int(CUSTOM_THEME));
+        assert!(changed.contains(&Id::Background));
+        assert_eq!((s.color(Id::Background), s.color(Id::Ansi3), s.int(Id::Theme)), (0x203040, 0x445566, CUSTOM_THEME));
+        assert!(!s.write().contains("custom_colors"), "the colors themselves are written instead");
+        let bad = Settings::parse("custom_colors = \"#123456\"\ncustom_colors = 4\nfont_size = 20");
+        assert_eq!((bad.1.len(), bad.0.custom, bad.0.int(Id::FontSize)), (2, None, 20));
+    }
+
+    #[test]
+    fn saving_keeps_custom_colors() {
+        let dir = env::temp_dir().join(format!("quill-custom-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let mut a = Settings::default();
+        let ids = a.set(Id::Background, Value::Color(0x203040));
+        a.save(&path, &ids).unwrap();
+        let ids = a.set(Id::Theme, Value::Int(1));
+        a.save(&path, &ids).unwrap();
+        // Another window that knows nothing of them saves something else.
+        let mut b = Settings::default();
+        let ids = b.set(Id::FontSize, Value::Int(20));
+        b.save(&path, &ids).unwrap();
+        let ids = b.set(Id::Theme, Value::Int(3));
+        b.save(&path, &ids).unwrap();
+        let mut c = Settings::load(&path);
+        assert_eq!(c.int(Id::Theme), 3, "no mix of two themes");
+        c.set(Id::Theme, Value::Int(CUSTOM_THEME));
+        assert_eq!(c.color(Id::Background), 0x203040);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

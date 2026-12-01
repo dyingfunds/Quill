@@ -19,6 +19,7 @@ so they need fontconfig and a monospace font but no display.
 | `src/main.rs` | Starts the shell and the window |
 | `src/app.rs` | Window, keyboard, mouse, and putting frames together |
 | `src/render.rs` | Paints the terminal's text, only where it changed |
+| `src/link.rs` | Finding and opening links |
 | `src/cursor.rs` | The gliding cursor and the ninja trail |
 | `src/splash.rs` | The opening animation |
 | `src/app/menu.rs` | The settings window |
