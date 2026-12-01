@@ -33,9 +33,12 @@ const MAX_PLACEMENTS: usize = 4096;
 const MAX_COMMAND: usize = 32 << 20;
 const MAX_CELLS: u32 = 4000;
 
+/// Forgiving, as Kitty is: chafa leaves stray bits at the end of every piece.
 const BASE64: GeneralPurpose = GeneralPurpose::new(
     &STANDARD,
-    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
 );
 
 // ---- finding commands in a program's output ----
@@ -458,6 +461,9 @@ impl Store {
         if id != 0 {
             self.placements.retain(|_, p| p.image != image || p.id != id);
         }
+        if !text {
+            self.drop_covered(term, cols, rows);
+        }
         let key = self.new_key();
         let left = term.grid().cursor.point.column.0;
         let part = [px, py, pw, ph];
@@ -467,6 +473,20 @@ impl Store {
             show(term, key, cols, rows, keys.get(b'C') == 1);
         }
         Ok(())
+    }
+
+    /// Frees a nameless picture about to be covered completely. Animations are often just that, over and over.
+    fn drop_covered<T>(&mut self, term: &Term<T>, cols: u32, rows: u32) {
+        let at = term.grid().cursor.point;
+        let Some(t) = marked(&term.grid()[at]).filter(|t| (t.row, t.col) == (0, 0)) else { return };
+        let Some(p) = self.get(t.key).filter(|p| p.cols <= cols && p.rows <= rows) else { return };
+        let image = p.image;
+        if self.images.get(&image).is_some_and(|i| i.id == 0 && i.number == 0) {
+            self.placements.remove(&t.key);
+            if self.unused(image) {
+                self.images.remove(&image);
+            }
+        }
     }
 
     fn delete<T: EventListener>(&mut self, keys: &Keys, term: &Term<T>) {
@@ -981,6 +1001,28 @@ mod tests {
         // One that is cut short does not ruin the next.
         b.ask("a=T,f=24,s=2,v=2,i=8,m=1", &[1; 6]);
         assert_eq!(b.show("i=9", 1, 1).as_deref(), Some("\x1b_Gi=9;OK\x1b\\"));
+    }
+
+    #[test]
+    fn pieces_the_way_chafa_sends_them() {
+        // No data with the first or last command, and padding and stray bits ("P=" for "M=") in between.
+        let mut b = Bench::new();
+        b.feed(b"\x1b_Ga=T,f=24,s=1,v=2,c=1,r=1,m=1\x1b\\\x1b_Gm=1;AQIDBP==\x1b\\\x1b_Gm=1;BQP=\x1b\\\x1b_Gm=0\x1b\\");
+        let s = b.pictures.store();
+        assert_eq!(s.images.values().next().unwrap().pixels.data, [0xff010203, 0xff040503]);
+    }
+
+    #[test]
+    fn animations_made_of_pictures_do_not_pile_up() {
+        let mut b = Bench::new();
+        for _ in 0..50 {
+            b.feed(b"\x1b[H");
+            b.show("", 40, 40);
+        }
+        assert_eq!(b.count(), (1, 1));
+        b.feed(b"\x1b[H");
+        b.show("", 10, 20);
+        assert_eq!((b.count(), b.tile(1, 1)), ((2, 2), Some((1, 1))), "one that still shows is kept");
     }
 
     #[test]

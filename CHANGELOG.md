@@ -2,6 +2,13 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.4] - 2026-12-01
+
+### Fixed
+
+- Pictures from chafa did not show at all.
+- Animations that chafa plays no longer use more and more memory.
+
 ## [0.2.3] - 2026-12-01
 
 ### Added
@@ -32,6 +39,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.4]: https://github.com/dyingfunds/Quill/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/dyingfunds/Quill/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/dyingfunds/Quill/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/dyingfunds/Quill/compare/v0.2.0...v0.2.1
