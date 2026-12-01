@@ -166,6 +166,8 @@ pub struct Quill {
     dirty: bool,
     /// Everything needs drawing.
     full: bool,
+    /// What the X server fills new areas of the window with.
+    backdrop: Option<u32>,
     last_frame: Instant,
     /// When to draw next even if nothing happens, for animations.
     wake: Option<Instant>,
@@ -237,6 +239,7 @@ impl Quill {
             stale: true,
             dirty: false,
             full: true,
+            backdrop: None,
             last_frame: now - Duration::from_millis(100),
             wake: None,
             cursor: None,
@@ -364,6 +367,7 @@ impl Quill {
             }
         }
         self.palette = Palette::new(&self.settings);
+        self.apply_backdrop();
         for id in ids {
             if !self.unsaved.contains(id) {
                 self.unsaved.push(*id);
@@ -382,12 +386,7 @@ impl Quill {
             window.set_transparent(alpha < 255);
             return;
         }
-        let Ok(handle) = window.window_handle() else { return };
-        let id = match handle.as_raw() {
-            RawWindowHandle::Xlib(h) => h.window as u32,
-            RawWindowHandle::Xcb(h) => h.window.get(),
-            _ => return,
-        };
+        let Some(id) = x11_id(window) else { return };
         let value = (self.settings.int(Id::Opacity) as u64 * u32::MAX as u64 / 100) as u32;
         let set = || -> Result<(), Box<dyn std::error::Error>> {
             use x11rb::connection::Connection;
@@ -401,6 +400,15 @@ impl Quill {
         };
         if let Err(e) = set() {
             eprintln!("quill: could not change the opacity: {e}");
+        }
+    }
+
+    /// Has new areas of the window match the theme until they are drawn.
+    fn apply_backdrop(&mut self) {
+        let color = self.settings.color(Id::Background);
+        if let Some(window) = self.window.as_ref().filter(|_| self.backdrop != Some(color)) {
+            backdrop(window, color);
+            self.backdrop = Some(color);
         }
     }
 
@@ -1121,6 +1129,31 @@ fn themed(el: &ActiveEventLoop, attrs: WindowAttributes) -> WindowAttributes {
     if el.is_wayland() { attrs.with_theme(Some(Theme::Dark)) } else { attrs }
 }
 
+fn x11_id(window: &Window) -> Option<u32> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => Some(h.window as u32),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    }
+}
+
+/// When a window grows, X11 shows the new part before it can be drawn, with whatever was there unless told a
+/// color. Wayland never shows half a frame.
+fn backdrop(window: &Window, color: u32) {
+    let Some(id) = x11_id(window) else { return };
+    let set = || -> Result<(), Box<dyn std::error::Error>> {
+        use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt, Gravity};
+        let (conn, _) = x11rb::connect(None)?;
+        // What was drawn stays where it is, or all of it would blink.
+        let look = ChangeWindowAttributesAux::new().background_pixel(color).bit_gravity(Gravity::NORTH_WEST);
+        conn.change_window_attributes(id, &look)?.check()?;
+        Ok(())
+    };
+    if let Err(e) = set() {
+        eprintln!("quill: could not set the window's background: {e}");
+    }
+}
+
 pub fn screens(el: &ActiveEventLoop) -> Vec<Rect> {
     let found: Vec<Rect> = el
         .available_monitors()
@@ -1208,6 +1241,7 @@ impl ApplicationHandler<AppEvent> for Quill {
             // Wayland only lets us copy with a key or click that the clipboard saw too.
             self.clipboard();
         }
+        self.apply_backdrop();
         if self.settings.int(Id::Opacity) < 100 {
             self.apply_opacity();
         }

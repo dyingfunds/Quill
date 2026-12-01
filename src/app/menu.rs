@@ -72,6 +72,7 @@ impl Quill {
             Ok(made) => made,
             Err(e) => return eprintln!("quill: could not open the settings: {e}"),
         };
+        backdrop(&window, panel::PAPER);
         let now = Instant::now();
         self.selecting = false;
         if !again {

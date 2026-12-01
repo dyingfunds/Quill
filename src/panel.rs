@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use swash::zeno::{Cap, Command, PathBuilder, Stroke, Transform};
 
 const INK: u32 = 0xf5f5f5;
-const PAPER: u32 = 0x0e0e0e;
+pub const PAPER: u32 = 0x0e0e0e;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Button {

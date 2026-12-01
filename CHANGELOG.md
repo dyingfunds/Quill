@@ -2,6 +2,13 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.11] - 2026-12-01
+
+### Fixed
+
+- On X11, the new part of a window being made bigger could be white for a moment. It now has the theme's
+  background from the start. The same goes for the settings window.
+
 ## [0.2.10] - 2026-12-01
 
 ### Changed
@@ -107,6 +114,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.11]: https://github.com/dyingfunds/Quill/compare/v0.2.10...v0.2.11
 [0.2.10]: https://github.com/dyingfunds/Quill/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/dyingfunds/Quill/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/dyingfunds/Quill/compare/v0.2.7...v0.2.8
