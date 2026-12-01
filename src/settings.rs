@@ -67,11 +67,12 @@ pub struct Def {
     pub needs: Option<Id>,
 }
 
-const BUILT_IN_REPO: &str = match option_env!("QUILL_REPO") {
-    Some(repo) => repo,
-    None if !env!("CARGO_PKG_REPOSITORY").is_empty() => env!("CARGO_PKG_REPOSITORY"),
-    None => "github.com/owner/quill",
-};
+/// Settings that older versions had. Config files may still mention them.
+const REMOVED: [&str; 14] = [
+    "menu_animation", "bold_is_bright", "letter_spacing", "sharp_text", "bold", "italic",
+    "cursor_flash_speed", "cursor_solid_while_typing", "programs_set_cursor", "start_width", "start_height",
+    "always_on_top", "programs_get_right_click", "repository",
+];
 
 macro_rules! settings {
     ($($id:ident $key:literal $section:ident $label:literal $help:literal $kind:expr $(; $needs:ident)?)*) => {
@@ -98,7 +99,6 @@ settings! {
     Selection "selection" Look "Selection" "Behind text you highlight." Color(0x444444)
     Border "border_color" Look "Border" "The line around the window." Color(0xffffff)
     Saturation "program_colors" Look "Program colors" "How colorful programs may be. 0% is pure black and white." Slider(100, 0, 100, 5, "%")
-    BoldBright "bold_is_bright" Look "Bright bold text" "Bold text uses the brighter color." Toggle(false)
     Ansi0 "black" Look "Black" "" Color(0x1a1a1a)
     Ansi1 "red" Look "Red" "" Color(0xb4b4b4)
     Ansi2 "green" Look "Green" "" Color(0xd2d2d2)
@@ -119,21 +119,14 @@ settings! {
     Font "font" Text "Font" "Monospace fonts installed on this computer." Font("FreeMono")
     FontSize "font_size" Text "Size" "Ctrl + and Ctrl - also work." Slider(12, 6, 48, 1, " pt")
     LineHeight "line_height" Text "Line height" "" Slider(100, 80, 200, 5, "%")
-    LetterSpacing "letter_spacing" Text "Letter spacing" "" Slider(0, -3, 12, 1, " px")
     FontWeight "thickness" Text "Thickness" "Makes thin fonts heavier." Slider(0, 0, 10, 1, "")
-    Hinting "sharp_text" Text "Sharper text" "Snap letters to whole pixels." Toggle(true)
-    Bold "bold" Text "Show bold" "" Toggle(true)
-    Italic "italic" Text "Show italics" "" Toggle(true)
 
     CursorShape "cursor_shape" Cursor "Shape" "" Choice(0, &["Beam", "Block", "Underline"])
     CursorSize "cursor_thickness" Cursor "Thickness" "For the beam and underline shapes." Slider(1, 1, 8, 1, " px")
     CursorColor "cursor_color" Cursor "Color" "" Color(0xffffff)
     Blink "cursor_flash" Cursor "Flash" "" Choice(2, &["Off", "Flash", "Pulse"])
-    BlinkSpeed "cursor_flash_speed" Cursor "Flash speed" "Time between flashes." Slider(530, 150, 1500, 10, " ms")
-    BlinkPause "cursor_solid_while_typing" Cursor "Stay solid while typing" "" Toggle(true)
     Glide "cursor_glide" Cursor "Glide" "Slide to the next letter instead of jumping." Toggle(true)
     GlideSpeed "cursor_glide_time" Cursor "Glide time" "Lower is snappier." Slider(180, 20, 400, 10, " ms") ; Glide
-    AppCursor "programs_set_cursor" Cursor "Programs can change it" "Lets editors like vim switch the shape." Toggle(true)
     Hollow "cursor_hollow" Cursor "Outline when unfocused" "" Toggle(false)
 
     Trail "trail" Trail "Ninja trail" "A slash that follows the cursor." Toggle(true)
@@ -157,10 +150,7 @@ settings! {
     BorderWidth "border_width" Window "Border" "" Slider(1, 0, 12, 1, " px")
     Opacity "opacity" Window "Opacity" "Needs a desktop with compositing." Slider(100, 30, 100, 5, "%")
     Remember "remember_window" Window "Remember size and place" "Open where you last closed it." Toggle(true)
-    Width "start_width" Window "Starting width" "Used when there is nothing to remember." Slider(1072, 320, 3840, 8, " px")
-    Height "start_height" Window "Starting height" "" Slider(605, 200, 2160, 5, " px")
     TitleBar "title_bar" Window "Title bar" "Your desktop's own title bar." Toggle(false)
-    OnTop "always_on_top" Window "Keep on top" "Stay above other windows." Toggle(false)
     MenuScale "menu_size" Window "Menu size" "How big this window's contents are." Slider(100, 75, 200, 5, "%")
     Fps "frame_rate" Window "Frame rate" "Higher is smoother and uses more power." Choice(1, &["30", "60", "120", "144"])
 
@@ -172,11 +162,9 @@ settings! {
     ScrollSpeed "scroll_speed" Terminal "Scroll speed" "Lines per wheel notch." Slider(3, 1, 20, 1, "")
     CopyOnSelect "copy_on_select" Terminal "Copy on select" "Also put highlighted text on the main clipboard." Toggle(false)
     MiddlePaste "middle_click_paste" Terminal "Middle-click paste" "" Toggle(true)
-    RightClickApps "programs_get_right_click" Terminal "Programs get right-click" "Programs that use the mouse take it. Ctrl+comma still opens these settings." Toggle(false)
     Bell "bell" Terminal "Bell" "" Choice(1, &["Off", "Flash border"])
 
     AutoCheck "check_for_updates" Updates "Check once a day" "Asks GitHub for the newest version number when Quill opens. Nothing is installed until you say so." Toggle(true)
-    Repository "repository" Updates "GitHub repository" "Where updates come from. Paste its link." Text("", BUILT_IN_REPO)
 }
 
 /// The colors a theme sets, in the same order as `Theme::colors`.
@@ -356,8 +344,7 @@ impl Settings {
                 continue;
             };
             let key = key.trim();
-            // Settings that older versions had.
-            if key == "menu_animation" {
+            if REMOVED.contains(&key) {
                 continue;
             }
             let Some(def) = DEFS.iter().find(|d| d.key == key) else {
@@ -571,6 +558,15 @@ mod tests {
         assert_eq!(s.text(Id::Font), "FreeMono");
         // An unquoted #abc reads as a comment, so it is reported instead of guessed at.
         assert_eq!(problems.len(), 6, "{problems:?}");
+    }
+
+    #[test]
+    fn configs_from_older_versions_still_load() {
+        let old: String = REMOVED.iter().map(|key| format!("{key} = true\n")).collect();
+        let (s, problems) = Settings::parse(&format!("{old}font_size = 20"));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(s.int(Id::FontSize), 20);
+        assert!(REMOVED.iter().all(|key| DEFS.iter().all(|d| d.key != *key)));
     }
 
     #[test]

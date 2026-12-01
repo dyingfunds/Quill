@@ -28,10 +28,9 @@ impl Status {
     }
 }
 
-/// `owner/name`, from a link or from just that. `typed` wins over what was built in.
-pub fn repository(typed: &str) -> Option<String> {
-    let text = if typed.trim().is_empty() { option_env!("QUILL_REPO").unwrap_or(env!("CARGO_PKG_REPOSITORY")) } else { typed };
-    slug(text)
+/// Where updates come from, as `owner/name`. Decided when Quill is built.
+pub fn repository() -> Option<String> {
+    slug(option_env!("QUILL_REPO").unwrap_or(env!("CARGO_PKG_REPOSITORY")))
 }
 
 fn slug(text: &str) -> Option<String> {

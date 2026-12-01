@@ -477,9 +477,12 @@ pub fn draw(canvas: &mut Canvas, text: &[u32], shape: Shape, r: Rect, s: &Settin
     }
 }
 
+/// Milliseconds between flashes.
+const FLASH: u64 = 530;
+
 /// How visible a flashing cursor is, and when that next changes.
 pub fn blink(s: &Settings, since: Duration) -> (f32, Option<Duration>) {
-    let half = s.int(Id::BlinkSpeed) as u64;
+    let half = FLASH;
     let ms = since.as_millis() as u64;
     match s.int(Id::Blink) {
         0 => (1.0, None),

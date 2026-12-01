@@ -20,7 +20,6 @@ pub enum Button {
     SelectAll,
     Clear,
     PlayOpening,
-    UseCurrentSize,
     CheckUpdates,
     InstallUpdate,
     OpenConfig,
@@ -296,7 +295,6 @@ impl Panel {
         }
         match self.section {
             Section::Opening => rows.push(Row::Press(Button::PlayOpening, "Try it", "Play")),
-            Section::Window => rows.push(Row::Press(Button::UseCurrentSize, "Start at the current size", "Use")),
             _ => {}
         }
         rows.push(Row::Press(Button::ResetPage, "Reset this page", "Reset"));
@@ -575,8 +573,7 @@ impl Panel {
                 let (text, button) = match (ctx.update, ctx.repo) {
                     (Status::Installed(v), _) => (format!("Version {v} is installed. Close Quill and open it again to use it."), None),
                     (Status::Installing(v), _) => (format!("Downloading version {v}..."), None),
-                    (_, None) if ctx.s.text(Id::Repository).is_empty() => ("Paste your GitHub repository's link below to get updates.".into(), None),
-                    (_, None) => ("That does not look like a GitHub repository link.".into(), None),
+                    (_, None) => ("This copy of Quill has nowhere to get updates from.".into(), None),
                     (Status::Checking, _) => ("Checking...".into(), None),
                     (Status::Available(v), _) => (format!("Version {v} is ready to install."), Some(("Update now", Button::InstallUpdate))),
                     (Status::UpToDate, _) => ("You have the newest version.".into(), Some(("Check again", Button::CheckUpdates))),
@@ -1777,9 +1774,9 @@ mod tests {
     #[test]
     fn searching() {
         let mut b = Bench::new(1088, 605);
-        b.write("flash speed");
+        b.write("glide time");
         let items = b.items();
-        assert!(items.iter().any(|i| i.hot == Hot::Slider(Id::BlinkSpeed)));
+        assert!(items.iter().any(|i| i.hot == Hot::Slider(Id::GlideSpeed)));
         assert!(!items.iter().any(|i| i.hot == Hot::Slider(Id::FontSize)));
         b.draw();
         b.write(" zzzz");

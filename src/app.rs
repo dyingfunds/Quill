@@ -6,9 +6,7 @@ use crate::font::{self, Fonts, UiFont};
 use crate::input;
 use crate::logo;
 use crate::panel::{self, Action, Button, Panel};
-use crate::pictures::{self, Pictures};
-use crate::pty::{Msg, PtySender};
-use crate::render::{CellSize, CursorCell, Frame, Palette, Renderer};
+use crate::render::{CursorCell, Frame, Palette, Renderer};
 use crate::settings::{self, default_value, Id, Section, Settings, Value};
 use crate::place::{self, Place, Places};
 use crate::splash::Splash;
@@ -18,6 +16,7 @@ mod menu;
 use menu::Menu;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -39,9 +38,11 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::x11::WindowAttributesExtX11;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Window, WindowId, WindowLevel};
+use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Window, WindowId};
 
 pub const TITLE: &str = "Quill";
+/// How big the first window is, when there is nothing to remember.
+pub const START_SIZE: (u32, u32) = (1072, 605);
 const RESIZE_GRIP: f64 = 6.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Cursor moves this soon after a key press count as typing.
@@ -57,8 +58,7 @@ const SETTLED: Duration = Duration::from_millis(500);
 #[derive(Debug)]
 pub enum AppEvent {
     Term(TermEvent),
-    /// About this repository.
-    Update(String, Status),
+    Update(Status),
 }
 
 /// Forwards terminal events to the window, collapsing floods of wakeups into one.
@@ -134,8 +134,7 @@ type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
 pub struct Quill {
     term: Arc<FairMutex<Term<Proxy>>>,
-    pty: PtySender,
-    pictures: Arc<Pictures>,
+    pty: EventLoopSender,
     pending: Arc<AtomicBool>,
     settings: Settings,
     config: PathBuf,
@@ -194,14 +193,13 @@ pub struct Quill {
 impl Quill {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        settings: Settings, config: PathBuf, term: Arc<FairMutex<Term<Proxy>>>, pty: PtySender,
-        pictures: Arc<Pictures>, proxy: Proxy, fonts: Fonts, size: Size, places: Places,
+        settings: Settings, config: PathBuf, term: Arc<FairMutex<Term<Proxy>>>, pty: EventLoopSender,
+        proxy: Proxy, fonts: Fonts, size: Size, places: Places,
     ) -> Quill {
         let now = Instant::now();
         Quill {
             term,
             pty,
-            pictures,
             pending: proxy.pending,
             proxy: proxy.proxy,
             places,
@@ -255,11 +253,11 @@ impl Quill {
         }
         self.save_places();
         self.save();
-        self.pty.send(Msg::Shutdown);
+        let _ = self.pty.send(Msg::Shutdown);
     }
 
     fn write(&self, bytes: impl Into<Vec<u8>>) {
-        self.pty.send(Msg::Input(bytes.into()));
+        let _ = self.pty.send(Msg::Input(bytes.into().into()));
     }
 
     fn mode(&self) -> TermMode {
@@ -284,10 +282,9 @@ impl Quill {
         let size = grid_size(&self.frame(), &self.fonts);
         if size != self.size {
             self.size = size;
-            self.pictures.resize(&mut self.term.lock(), size);
+            self.term.lock().resize(size);
         }
-        self.pictures.set_cell(CellSize { w: self.fonts.cell_w, h: self.fonts.cell_h });
-        self.pty.send(Msg::Resize(window_size(size, &self.fonts)));
+        let _ = self.pty.send(Msg::Resize(window_size(size, &self.fonts)));
         self.motion.hide();
         self.redraw_all();
     }
@@ -349,8 +346,6 @@ impl Quill {
                         w.set_decorations(self.settings.on(Id::TitleBar));
                     }
                 }
-                Id::OnTop => self.apply_level(),
-                Id::Repository if !self.update.busy() => self.update = Status::Idle,
                 _ => {}
             }
         }
@@ -362,17 +357,6 @@ impl Quill {
         }
         self.save_at = Some(Instant::now() + SAVE_AFTER);
         self.redraw_all();
-    }
-
-    fn apply_level(&self) {
-        if let Some(w) = &self.window {
-            let top = self.settings.on(Id::OnTop);
-            let level = if top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
-            w.set_window_level(level);
-            if let Some(menu) = &self.menu {
-                menu.window.set_window_level(level);
-            }
-        }
     }
 
     /// winit has no call for this, so ask the compositor directly.
@@ -438,7 +422,7 @@ impl Quill {
             if self.full {
                 self.renderer.forget();
             }
-            self.cursor = self.renderer.snapshot(&mut self.term.lock(), &self.palette, &self.pictures);
+            self.cursor = self.renderer.snapshot(&mut self.term.lock(), &self.palette);
             let border = self.settings.color(Id::Border);
             areas = self.renderer.paint(&mut self.base, &frame, &mut self.fonts, &self.palette, border, self.full);
         }
@@ -476,9 +460,7 @@ impl Quill {
         if let Some(c) = self.cursor {
             let o = frame.origin();
             let (x, y) = ((o + c.col * cell.0) as f32, (o + c.row * cell.1) as f32);
-            let own = [Shape::Beam, Shape::Block, Shape::Underline][s.int(Id::CursorShape) as usize];
             let mut shape = match c.shape {
-                _ if !s.on(Id::AppCursor) => own,
                 CursorShape::Block => Shape::Block,
                 CursorShape::Underline => Shape::Underline,
                 CursorShape::HollowBlock => Shape::Hollow,
@@ -494,7 +476,7 @@ impl Quill {
             if self.motion.step(half, s, now) {
                 wakes.push(tick);
             }
-            if s.on(Id::BlinkPause) && was != self.motion.pos() && was.is_some() {
+            if was != self.motion.pos() && was.is_some() {
                 self.blink_from = now;
             }
             let inside = frame.inside();
@@ -595,7 +577,7 @@ impl Quill {
     }
 
     fn copy_selection(&mut self, kind: LinuxClipboardKind) -> bool {
-        let text = self.term.lock().selection_to_string().map(pictures::strip).filter(|t| !t.is_empty());
+        let text = self.term.lock().selection_to_string().filter(|t| !t.is_empty());
         let found = text.is_some();
         if let Some(text) = text {
             self.store(kind, text);
@@ -680,12 +662,6 @@ impl Quill {
                 self.terminal_changed();
             }
             Button::PlayOpening => self.splash = Some(Splash::new()),
-            Button::UseCurrentSize => {
-                let size = self.window_px();
-                self.set(Id::Width, Value::Int(size.width as i32));
-                self.set(Id::Height, Value::Int(size.height as i32));
-                self.panel.say(format!("The starting size is now {} by {}.", size.width, size.height), now);
-            }
             Button::OpenConfig => {
                 // Make sure there is something to open.
                 self.save();
@@ -772,9 +748,7 @@ impl Quill {
             self.write(bytes);
             let now = Instant::now();
             self.last_key = Some(now);
-            if self.settings.on(Id::BlinkPause) {
-                self.blink_from = now;
-            }
+            self.blink_from = now;
         }
     }
 
@@ -864,7 +838,7 @@ impl Quill {
             }
         }
         let reports = self.reports_mouse(mode);
-        if code == 2 && !(reports && self.settings.on(Id::RightClickApps)) {
+        if code == 2 {
             self.want_menu = true;
             return;
         }
@@ -1049,7 +1023,7 @@ impl ApplicationHandler<AppEvent> for Quill {
             return;
         }
         let s = &self.settings;
-        let size = PhysicalSize::new(s.int(Id::Width) as u32, s.int(Id::Height) as u32);
+        let size = PhysicalSize::new(START_SIZE.0, START_SIZE.1);
         let remembered = self.places.main.filter(|_| s.on(Id::Remember));
         let mut attrs = Window::default_attributes()
             .with_title(TITLE)
@@ -1083,9 +1057,6 @@ impl ApplicationHandler<AppEvent> for Quill {
             }
         }
         self.window = Some(window);
-        if self.settings.on(Id::OnTop) {
-            self.apply_level();
-        }
         if self.settings.int(Id::Opacity) < 100 {
             self.apply_opacity();
         }
@@ -1096,11 +1067,8 @@ impl ApplicationHandler<AppEvent> for Quill {
     fn user_event(&mut self, el: &ActiveEventLoop, event: AppEvent) {
         let event = match event {
             AppEvent::Term(event) => event,
-            AppEvent::Update(repo, status) => {
-                // The repository may have been changed while this was on its way.
-                let same = update::repository(self.settings.text(Id::Repository)) == Some(repo);
-                let keep = same || matches!(status, Status::Installed(_));
-                self.update = if keep { status } else { Status::Idle };
+            AppEvent::Update(status) => {
+                self.update = status;
                 if let Some(m) = &mut self.menu {
                     m.dirty = true;
                 }

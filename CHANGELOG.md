@@ -2,6 +2,16 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.7] - 2026-12-01
+
+### Removed
+
+- Pictures, to keep Quill small. Programs that send them are ignored.
+- Thirteen settings that hardly anyone changes: bright bold text, show bold, show italics, sharper text, letter
+  spacing, flash speed, stay solid while typing, programs can change the cursor, programs get right-click,
+  starting width and height, keep on top, and the update repository. Quill now always does what it did by
+  default, and config files that mention them still work. Copies built from a fork still update from it.
+
 ## [0.2.6] - 2026-12-01
 
 ### Changed
@@ -56,6 +66,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.7]: https://github.com/dyingfunds/Quill/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/dyingfunds/Quill/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/dyingfunds/Quill/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/dyingfunds/Quill/compare/v0.2.3...v0.2.4

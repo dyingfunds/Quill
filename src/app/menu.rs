@@ -52,9 +52,6 @@ impl Quill {
         if let Some(r) = rect {
             attrs = attrs.with_position(PhysicalPosition::new(r.x, r.y)).with_inner_size(PhysicalSize::new(r.w as u32, r.h as u32));
         }
-        if self.settings.on(Id::OnTop) {
-            attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
-        }
         let made = el.create_window(attrs).map_err(|e| e.to_string()).and_then(|window| {
             let window = Rc::new(window);
             let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
@@ -103,7 +100,7 @@ impl Quill {
         let cell = self.cell_size();
         let has_selection = self.has_selection();
         let ui = self.ui.get_or_insert_with(UiFont::new);
-        let repo = update::repository(shown.text(Id::Repository));
+        let repo = update::repository();
         let mut ctx = panel::Ctx { s: &shown, ui, frame, cell, has_selection, update: &self.update, repo: repo.as_deref(), now: Instant::now() };
         Some(f(&mut self.panel, &mut ctx, &mut self.settings))
     }
@@ -272,7 +269,7 @@ impl Quill {
         if self.update.busy() || matches!(self.update, Status::Installed(_)) {
             return;
         }
-        let Some(repo) = update::repository(self.settings.text(Id::Repository)) else { return };
+        let Some(repo) = update::repository() else { return };
         self.update = Status::Checking;
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
@@ -280,23 +277,23 @@ impl Quill {
                 Status::Failed(_) if quiet => Status::Idle,
                 status => status,
             };
-            let _ = proxy.send_event(AppEvent::Update(repo, status));
+            let _ = proxy.send_event(AppEvent::Update(status));
         });
     }
 
     pub(super) fn install_update(&mut self) {
-        let (Status::Available(new), Some(repo)) = (self.update.clone(), update::repository(self.settings.text(Id::Repository))) else { return };
+        let (Status::Available(new), Some(repo)) = (self.update.clone(), update::repository()) else { return };
         self.update = Status::Installing(new.clone());
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let status = update::install(&repo, &new);
-            let _ = proxy.send_event(AppEvent::Update(repo, status));
+            let _ = proxy.send_event(AppEvent::Update(status));
         });
     }
 
     /// At most once a day, however often Quill is opened.
     pub(super) fn daily_check(&mut self) {
-        if !self.settings.on(Id::AutoCheck) || update::repository(self.settings.text(Id::Repository)).is_none() {
+        if !self.settings.on(Id::AutoCheck) || update::repository().is_none() {
             return;
         }
         let stamp = settings::state_dir().join("checked");

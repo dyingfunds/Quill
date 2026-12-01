@@ -88,9 +88,6 @@ pub struct Fonts {
     family: String,
     px: f32,
     weight: f32,
-    hint: bool,
-    /// Space added to the left of every letter.
-    inset: i32,
     ctx: ScaleContext,
     styles: [Option<Font>; 4],
     tried_emoji: bool,
@@ -110,8 +107,6 @@ impl Fonts {
             family: String::new(),
             px: 16.0,
             weight: 0.0,
-            hint: true,
-            inset: 0,
             ctx: ScaleContext::new(),
             styles: [None; 4],
             tried_emoji: false,
@@ -133,7 +128,6 @@ impl Fonts {
         // 12pt is 16 pixels.
         self.px = settings.int(Id::FontSize) as f32 * 96.0 / 72.0;
         self.weight = settings.int(Id::FontWeight) as f32 * self.px / 16.0 * 0.1;
-        self.hint = settings.on(Id::Hinting);
         self.ascii = (0..512).map(|_| None).collect();
         self.cache.clear();
 
@@ -143,9 +137,7 @@ impl Fonts {
         };
         let m = regular.metrics(&[]).scale(self.px);
         let advance = regular.glyph_metrics(&[]).scale(self.px).advance_width(regular.charmap().map('0'));
-        let spacing = settings.int(Id::LetterSpacing);
-        self.cell_w = (advance.ceil() as i32 + spacing).max(2) as usize;
-        self.inset = spacing.max(0) / 2;
+        self.cell_w = (advance.ceil() as i32).max(2) as usize;
 
         // Extra line height goes evenly above and below the text.
         let natural = m.ascent.ceil() + m.descent.ceil() + m.leading.max(0.0).round();
@@ -214,7 +206,7 @@ impl Fonts {
         if advance > width as f32 * 1.05 {
             px *= width as f32 / advance;
         }
-        let mut scaler = self.ctx.builder(font).size(px).hint(self.hint).build();
+        let mut scaler = self.ctx.builder(font).size(px).hint(true).build();
         let sources = [
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
@@ -240,7 +232,7 @@ impl Fonts {
         if !main && h <= self.cell_h {
             top = top.min(self.ascent).max(self.ascent - (self.cell_h - h) as i32);
         }
-        Some(Glyph { left: p.left + self.inset, top, width: w, height: h, color, data: image.data })
+        Some(Glyph { left: p.left, top, width: w, height: h, color, data: image.data })
     }
 
     /// Box-filter an oversized color bitmap (emoji) down to the cell.
