@@ -308,7 +308,7 @@ impl Quill {
         let size = grid_size(&self.frame(), &self.fonts);
         if size != self.size {
             self.size = size;
-            self.term.lock().resize(size);
+            fit(&mut self.term.lock(), size);
         }
         let _ = self.pty.send(Msg::Resize(window_size(size, &self.fonts)));
         self.motion.hide();
@@ -1062,6 +1062,64 @@ impl Quill {
     }
 }
 
+/// Resizes the terminal. When narrowing wraps a line, the top of the screen is pushed into the history, even
+/// with empty space below: a prompt alone on the top line would vanish, and output would jump up. As many lines
+/// come back as there is room for, by taking the empty rows away and adding them again, which pulls lines back.
+/// The cursor is followed with a mark, since the terminal loses count when it goes above the top.
+fn fit<T: EventListener>(term: &mut Term<T>, size: Size) {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return term.resize(size);
+    }
+    let before = term.grid().history_size();
+    let marked = !term.grid().cursor.input_needs_wrap;
+    let at = term.grid().cursor.point;
+    let under = term.grid()[at].c;
+    if marked {
+        term.grid_mut()[at].c = MARK;
+    }
+    term.resize(size);
+    let pushed = term.grid().history_size().saturating_sub(before);
+    let mark = find_mark(term, size);
+    let grid = term.grid();
+    let blank = |line: usize| (0..size.cols).all(|col| grid[Line(line as i32)][Column(col)].c == ' ');
+    let below = mark.map_or(0, |p| p.line.0 as usize + 1);
+    let free = (below..size.rows).rev().take_while(|line| blank(*line)).count();
+    let back = pushed.min(free);
+    if back > 0 {
+        term.resize(Size { rows: size.rows - back, ..size });
+        term.resize(size);
+    }
+    if !marked {
+        return;
+    }
+    match find_mark(term, size) {
+        Some(p) => {
+            term.grid_mut()[p].c = under;
+            term.grid_mut().cursor.point = p;
+        }
+        // Gone into the history, along with the line it was on.
+        None => {
+            let history = term.grid().history_size() as i32;
+            for line in -history..0 {
+                for col in 0..size.cols {
+                    let cell = &mut term.grid_mut()[Line(line)][Column(col)];
+                    if cell.c == MARK {
+                        cell.c = under;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Never typed by anyone, and as wide as one cell.
+const MARK: char = '\u{10fffd}';
+
+fn find_mark<T: EventListener>(term: &Term<T>, size: Size) -> Option<Point> {
+    let grid = term.grid();
+    (0..size.rows as i32).flat_map(|l| (0..size.cols).map(move |c| Point::new(Line(l), Column(c)))).find(|p| grid[*p].c == MARK)
+}
+
 /// "error:" is the word "error".
 fn drop_last_colon<T: EventListener>(term: &mut Term<T>) {
     let Some(range) = term.selection.as_ref().and_then(|s| s.to_range(term)) else { return };
@@ -1492,6 +1550,72 @@ mod tests {
                     assert_eq!(*p == 7, drawn.iter().any(|r| r.contains(x, y)), "{w}x{h} to {nw}x{nh} at {x},{y}");
                 }
             }
+        }
+    }
+
+    /// What each line of the screen says, without the spaces at the end.
+    fn screen(term: &Term<VoidListener>) -> Vec<String> {
+        let g = term.grid();
+        (0..g.screen_lines() as i32).map(|l| (0..g.columns()).map(|c| g[Line(l)][Column(c)].c).collect::<String>().trim_end().to_string()).collect()
+    }
+
+    /// A prompt like fish's: an arrow, and the time at the right edge.
+    fn prompted(lines: &[&str], cols: usize, rows: usize) -> Term<VoidListener> {
+        let mut term = Term::new(term_config(&Settings::default()), &TermSize::new(cols, rows), VoidListener);
+        let mut parser: Processor = Processor::new();
+        for l in lines {
+            parser.advance(&mut term, format!("{l}\r\n").as_bytes());
+        }
+        parser.advance(&mut term, format!("» \x1b[{}G18:39\r\x1b[2C", cols - 5).as_bytes());
+        term
+    }
+
+    #[test]
+    fn narrowing_keeps_a_prompt_and_what_is_above_it_on_the_screen() {
+        for lines in [vec![], vec!["neofetch", "OS: Linux", "Shell: fish"]] {
+            let mut term = prompted(&lines.iter().map(|s| &**s).collect::<Vec<_>>(), 80, 24);
+            let start = screen(&term);
+            for cols in [40, 70, 25, 60, 33, 80] {
+                fit(&mut term, Size { cols, rows: 24 });
+                let now = screen(&term);
+                assert_eq!(&now[..lines.len()], &start[..lines.len()], "{cols} columns: what was above moved");
+                assert!(now[lines.len()].starts_with("»"), "{cols} columns: the prompt is gone: {now:?}");
+                assert_eq!(term.grid().cursor.point, Point::new(Line(lines.len() as i32), Column(2)), "{cols} columns");
+                assert_eq!(term.grid().history_size(), 0);
+            }
+            assert_eq!(screen(&term), start, "back where it began");
+            assert!(!screen(&term).concat().contains(MARK));
+        }
+    }
+
+    #[test]
+    fn the_cursor_stays_put_in_odd_places_and_the_mark_never_shows() {
+        // At the very end of a full line, typing in the middle of a wrapped command, and on the bottom line.
+        let long = "y".repeat(79);
+        for (text, cols) in [(format!("{long}z"), 80), ("» echo a very long command here".to_string(), 20), ("ab".to_string(), 3)] {
+            let mut term = Term::new(term_config(&Settings::default()), &TermSize::new(cols, 5), VoidListener);
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut term, format!("1\r\n2\r\n3\r\n4\r\n{text}\x1b[D\x1b[D").as_bytes());
+            for c in [cols / 2 + 1, cols + 7, cols.saturating_sub(1).max(2), cols] {
+                fit(&mut term, Size { cols: c, rows: 5 });
+                let p = term.grid().cursor.point;
+                assert!(p.line.0 >= 0 && (p.line.0 as usize) < 5 && p.column.0 < c, "{text}: {p:?}");
+                let all: String = (-(term.grid().history_size() as i32)..5).flat_map(|l| (0..c).map(move |x| (l, x))).map(|(l, x)| term.grid()[Line(l)][Column(x)].c).collect();
+                assert!(!all.contains(MARK), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_screen_resizes_as_it_always_did() {
+        let lines: Vec<String> = (0..30).map(|i| format!("line {i} {}", "x".repeat(i))).collect();
+        let lines: Vec<&str> = lines.iter().map(|s| &**s).collect();
+        let (mut ours, mut plain) = (prompted(&lines, 80, 24), prompted(&lines, 80, 24));
+        for cols in [40, 70, 25, 80] {
+            fit(&mut ours, Size { cols, rows: 24 });
+            plain.resize(Size { cols, rows: 24 });
+            assert_eq!(screen(&ours), screen(&plain));
+            assert_eq!(ours.grid().cursor.point, plain.grid().cursor.point);
         }
     }
 

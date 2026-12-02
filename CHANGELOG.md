@@ -2,6 +2,15 @@
 
 What changed in each version of Quill, newest first.
 
+## [0.2.14] - 2026-12-01
+
+### Fixed
+
+- With your own fish prompt, resizing the window left old copies of the prompt all over the screen, or wiped what
+  was above it. fish now leaves rearranging the text to Quill, as it does for other terminals.
+- Making the window narrower no longer pushes a prompt on the top line out of sight, or moves the output up when
+  there is room below.
+
 ## [0.2.13] - 2026-12-01
 
 ### Fixed
@@ -127,6 +136,7 @@ What changed in each version of Quill, newest first.
 
 The first public release.
 
+[0.2.14]: https://github.com/dyingfunds/Quill/compare/v0.2.13...v0.2.14
 [0.2.13]: https://github.com/dyingfunds/Quill/compare/v0.2.12...v0.2.13
 [0.2.12]: https://github.com/dyingfunds/Quill/compare/v0.2.11...v0.2.12
 [0.2.11]: https://github.com/dyingfunds/Quill/compare/v0.2.10...v0.2.11

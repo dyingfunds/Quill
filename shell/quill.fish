@@ -17,6 +17,12 @@ if status is-interactive; and set -q QUILL_INTEGRATION
         set -e QUILL_NO_XDG
     end
 
+    # Quill rearranges text itself when the window is resized, like the terminals fish knows by name.
+    # If fish redrew its prompt as well, the two would fight and leave old prompts behind.
+    if not set -q fish_handle_reflow
+        set -g fish_handle_reflow 0
+    end
+
     if contains -- no-greeting $options
         function fish_greeting
         end
